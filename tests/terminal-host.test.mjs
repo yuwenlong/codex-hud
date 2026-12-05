@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { closePtyHandle, inspectFooter, isDefaultProcessTitle, resolveObservedTitle } from '../lib/terminal-host.mjs';
+import { closePtyHandle, inspectFooter, isDefaultProcessTitle, readScreen, resolveObservedTitle } from '../lib/terminal-host.mjs';
 
 const require = createRequire(import.meta.url);
 const firstId = '01a1ee97-bbc8-7382-995e-b80b8d24ad74';
@@ -186,7 +186,7 @@ const basicHud = `
   },
 `;
 
-function frameFixture(firstFrame = 'composer()') {
+function frameFixture(firstFrame = 'composer()', { fullWidthDivider = false } = {}) {
   return String.raw`
     const esc = '\x1b';
     const bottom = process.stdout.rows;
@@ -195,23 +195,25 @@ function frameFixture(firstFrame = 'composer()') {
     const cursor = row => esc + '[' + row + ';3H';
     const title = ${JSON.stringify('\x1b]2;' + abbreviated(firstId) + '\x07')};
     const id = ${JSON.stringify(firstId)};
-    const footer = ${JSON.stringify('  ' + firstId + ' · GPT-6.2-Sol default · Context 0% used · 0.171.0')};
+    const version = ${JSON.stringify(fullWidthDivider ? '0.174.0' : '0.171.0')};
+    const footer = '  ' + id + ' · GPT-6.2-Sol default · Context 0% used · ' + version;
     const shortcuts = '  ← for agents · ? for shortcuts';
     const blank = esc + '[48;5;236m ' + esc + '[0m';
+    const divider = ${fullWidthDivider} ? '─'.repeat(columns) : blank;
     function composer(prompt = bottom - 3, hint = '') {
       const input = Array.from({ length: bottom - 3 - prompt }, (_, index) => draw(prompt + index + 1, '  continued input'));
-      return title + esc + '[2J' + draw(prompt, '› Ask Codex to do anything') + input.join('') + draw(bottom - 2, blank) + draw(bottom - 1, footer + hint)
+      return title + esc + '[2J' + draw(prompt, '› Ask Codex to do anything') + input.join('') + draw(bottom - 2, divider) + draw(bottom - 1, footer + hint)
         + draw(bottom, shortcuts) + cursor(bottom - 3) + esc + '[?25h';
     }
     function startup() {
       return esc + '[2J' + draw(bottom - 2, '› Ask Codex to do anything')
-        + draw(bottom - 1, blank) + draw(bottom, '  ? for shortcuts') + cursor(bottom - 2) + esc + '[?25h';
+        + draw(bottom - 1, divider) + draw(bottom, '  ? for shortcuts') + cursor(bottom - 2) + esc + '[?25h';
     }
     function startupMetrics(typed = false) {
       const controls = typed ? '                          ' : columns < 60 ? '  ← for agents' : shortcuts;
       const gap = columns < 60 ? '           ' : '     ';
-      return startup() + esc + '[2J' + draw(bottom - 3, typed ? '› hello' : '› Ask Codex to do anything') + draw(bottom - 2, blank)
-        + draw(bottom - 1, '  gpt-5.4 default · Context 0% used · 0.171.0')
+      return startup() + esc + '[2J' + draw(bottom - 3, typed ? '› hello' : '› Ask Codex to do anything') + draw(bottom - 2, divider)
+        + draw(bottom - 1, '  gpt-5.4 default · Context 0% used · ' + version)
         + draw(bottom, controls + gap + '⚠ 1 warning · f2 to view')
         + (typed ? esc + '[' + (bottom - 3) + ';8H' : cursor(bottom - 3));
     }
@@ -237,6 +239,7 @@ function frameFixture(firstFrame = 'composer()') {
       const command = String(bytes);
       if (command === 'n') process.stdout.write(composer());
       if (command === 'd') process.stdout.write(startupMetrics());
+      if (command === 'r') process.stdout.write(draw(bottom - 2, '─'.repeat(columns - 1)) + esc + '[K' + cursor(bottom - 3));
       if (command === 'hello') process.stdout.write(esc + '[2J' + draw(bottom - 1, '› hello') + draw(bottom, blank) + esc + '[' + (bottom - 1) + ';8H');
       if (command === 'b') process.stdout.write(startupMetrics(true));
       if (command === 'a') process.stdout.write(esc + '[2J' + draw(bottom - 2, '› 1. Yes, proceed')
@@ -337,6 +340,37 @@ test('keeps the startup HUD when a narrow terminal shows only the agents shortcu
   assert.doesNotMatch(terminal.painted(), /gpt-5\.4 default · Context/u);
 });
 
+test('shows the provisional HUD below the Codex 0.174 composer divider', { timeout: 6000 }, async t => {
+  const terminal = hostFixture(t, frameFixture('startup()', { fullWidthDivider: true }), basicHud);
+  const startup = await terminal.observe(lines => lines.includes('? for shortcuts'));
+  assert.ok(startup.includes('workspace'), startup.join('\n'));
+  terminal.outer.write('d');
+  const metrics = await terminal.observe(lines => lines.some(line => line.includes('⚠ 1 warning')));
+  assert.ok(metrics.includes('[gpt-5.4] │ workspace'), metrics.join('\n'));
+  assert.doesNotMatch(metrics.join('\n'), /gpt-5\.4 default · Context/u);
+});
+
+test('replaces the Codex 0.174 live footer while preserving picker and short spacer frames', { timeout: 6000 }, async t => {
+  const terminal = hostFixture(t, frameFixture('composer()', { fullWidthDivider: true }), basicHud);
+  const live = await terminal.observe(lines => lines.some(line => line.includes('for shortcuts')));
+  assert.ok(live.some(line => line.endsWith(' │ workspace')), live.join('\n'));
+  assert.ok(!live.some(line => line.includes(firstId)));
+
+  terminal.outer.write('w');
+  const working = await terminal.observe(lines => lines.some(line => line.includes('Working (2m')));
+  assert.ok(working.some(line => line.endsWith(' │ workspace')), working.join('\n'));
+  terminal.outer.write('m');
+  const picker = await terminal.observe(lines => lines.includes('› Select model'));
+  assert.ok(picker.includes('enter select · esc back'));
+  assert.ok(!picker.some(line => line.endsWith(' │ workspace')));
+
+  terminal.outer.write('n');
+  await terminal.observe(lines => lines.some(line => line.endsWith(' │ workspace')));
+  terminal.outer.write('r');
+  const shorter = await terminal.observe(lines => lines.some(line => line.includes(firstId)));
+  assert.ok(!shorter.some(line => line.endsWith(' │ workspace')));
+});
+
 const foldedHud = `
   initialHud({ model, reasoning, contextPercent, version, taskProgress }) {
     const tasks = taskProgress ? ' │ Tasks ' + taskProgress.completed + '/' + taskProgress.total : '';
@@ -344,6 +378,64 @@ const foldedHud = `
   },
   async readHud() { return ''; },
 `;
+
+test('clips a partial wide glyph at the visible boundary and keeps a complete one', async t => {
+  const { Terminal } = require('@xterm/headless');
+  const terminal = new Terminal({ cols: 132, rows: 14, allowProposedApi: true });
+  t.after(() => terminal.dispose());
+  terminal.write('\x1b[?1049h\x1b[3;97H中\x1b[9;98H界');
+  await onceWrite(terminal);
+  terminal.resize(98, 14);
+  terminal.write('\x1b[6;1H› Ask Codex to do anything\x1b[7;1H' + '─'.repeat(98)
+    + '\x1b[8;1H  ' + firstId + ' · GPT-6.2-Astra max'
+    + '\x1b[9;1H  · Context 10% used · 0.174.0'
+    + '\x1b[10;1H  ← for agents · ? for shortcuts\x1b[6;3H');
+  await onceWrite(terminal);
+
+  assert.equal(terminal.buffer.active.getLine(8).getCell(97).getWidth(), 2,
+    'the fixture retains the first cell of a clipped wide glyph');
+  const frame = readScreen(terminal, true, abbreviated(firstId));
+  assert.equal(frame.footer?.threadId, firstId);
+  assert.equal(frame.footer?.contextPercent, 10);
+  assert.equal(frame.footer?.version, '0.174.0');
+  assert.doesNotMatch(frame.plain[8], /界/u);
+  assert.doesNotMatch(frame.rendered[8], /界/u);
+  assert.match(frame.plain[2], /中$/u);
+  assert.match(frame.rendered[2], /中$/u);
+});
+
+test('replaces a wrapped footer after shrinking past retained cells and a clipped wide glyph', { timeout: 6000 }, async t => {
+  const fixture = String.raw`
+    const esc = '\x1b';
+    const bottom = process.stdout.rows;
+    const draw = (row, line, column = 1) => esc + '[' + row + ';' + column + 'H' + line;
+    const id = ${JSON.stringify(firstId)};
+    const title = ${JSON.stringify('\x1b]2;' + abbreviated(firstId) + '\x07')};
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+    process.stdout.on('resize', () => {
+      if (process.stdout.columns !== 98) return;
+      process.stdout.write(title + esc + '[?2026h'
+        + draw(1, 'Narrow viewport') + draw(bottom - 4, '› Resized composer')
+        + draw(bottom - 3, ' ') + draw(bottom - 2, '  ' + id + ' · GPT-6.2-Astra max')
+        + draw(bottom - 1, '  · Context 10% used · 0.174.0')
+        + draw(bottom, '  ← for agents · ? for shortcuts')
+        + esc + '[' + (bottom - 4) + ';3H' + esc + '[?2026l');
+    });
+    process.stdout.write(esc + '[?1049h' + draw(1, 'Wide viewport') + draw(1, 'retained cells', 100)
+      + draw(bottom - 1, '界', 98) + draw(bottom - 1, 'retained cells', 100));
+  `;
+  const terminal = hostFixture(t, fixture, foldedHud, 132);
+  await terminal.observe(lines => lines.some(line => line.includes('界retained cells')));
+  terminal.screen.resize(98, 24);
+  terminal.outer.resize(98, 24);
+  const resized = await terminal.observe(lines => lines.includes('› Resized composer')
+    && lines.some(line => line.includes('for shortcuts')));
+  assert.equal(resized[0], 'Narrow viewport');
+  assert.ok(resized.includes('GPT-6.2-Astra max │ v0.174.0'), resized.join('\n'));
+  assert.ok(resized.includes('Context: 10%'));
+  assert.doesNotMatch(resized.join('\n'), /Context 10% used|retained cells|界/u);
+});
 
 for (const columns of [42, 51, 76]) {
   test(`replaces all folded footer rows at ${columns} columns through mouse input and shutdown`, { timeout: 6000 }, async t => {
@@ -1157,7 +1249,8 @@ test('settleFrozen ignores pure CSI, thaws on consecutive resize to modal, and c
       if (mode === 'hold-csi') {
         process.stdout.write(esc + '[2J' + esc + '[?2026h' + esc + '[?25l' + esc + '[1;1H');
       } else if (mode === 'sync-modal') {
-        process.stdout.write(esc + '[?2026h' + esc + '[2J' + draw(process.stdout.rows - 2, '› Select model')
+        const size = process.stdout.columns + 'x' + process.stdout.rows;
+        process.stdout.write(esc + '[?2026h' + esc + '[2J' + draw(process.stdout.rows - 2, '› Select model at ' + size)
           + draw(process.stdout.rows, '  enter select · esc back') + esc + '[?25l' + esc + '[?2026l');
       } else if (mode === 'steep-shrink') {
         // Delay redraw beyond paint so frozen bottom-cropping is observed first (< frozenTimeout 200ms)
@@ -1192,7 +1285,7 @@ test('settleFrozen ignores pure CSI, thaws on consecutive resize to modal, and c
   await delay(40);
   terminal.screen.resize(92, 21);
   terminal.outer.resize(92, 21);
-  const modal = await terminal.observe(lines => lines.includes('› Select model'));
+  const modal = await terminal.observe(lines => lines.includes('› Select model at 92x21'));
   assert.ok(!modal.some(line => line.includes('workspace')));
 
   // 3. Steep shrink when withHud returns undefined crops frozen bottom, masks native UUID, and guards cursor row
@@ -1327,7 +1420,7 @@ function hostFixture(t, fixture, readers, cols = 100, height = 24, trace) {
     output.dispose();
     screen.dispose();
   });
-  const rows = () => Array.from({ length: screen.rows }, (_, index) => screen.buffer.active.getLine(index)?.translateToString(true).trim() ?? '');
+  const rows = () => Array.from({ length: screen.rows }, (_, index) => screen.buffer.active.getLine(index)?.translateToString(true, 0, screen.cols).trim() ?? '');
   async function observe(predicate) {
     for (let elapsed = 0; elapsed < 4000 && !exited; elapsed += 20) {
       const lines = rows();

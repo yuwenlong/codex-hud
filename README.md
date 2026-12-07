@@ -2,6 +2,8 @@
 
 English · [简体中文](README_zh.md)
 
+Community link · [LINUX DO](https://linux.do/)
+
 Codex HUD adds a multi-line HUD directly below the Codex CLI input box. Follow the installation steps for your shell, then run your usual command.
 
 ```sh

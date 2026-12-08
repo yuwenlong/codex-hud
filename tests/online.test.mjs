@@ -678,38 +678,87 @@ test('Bash online uninstall ignores a manager absent from the ownership manifest
   assert.equal(readFileSync(script, 'utf8'), manager);
 });
 
-test('PowerShell uninstall chooses a compatible runtime for v2 and v3 backups', { skip: process.platform !== 'win32' }, async t => {
-  const home = mkdtempSync(join(tmpdir(), 'codex-hud online 中文 '));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const log = join(home, 'calls');
-  const recoveryManager = join(home, 'release.mjs');
-  const wrapper = join(home, 'offline-uninstall.ps1');
-  writeFileSync(recoveryManager, manager);
-  writeFileSync(wrapper, `
+for (const shell of ['powershell.exe', 'pwsh.exe']) {
+  test(`PowerShell online install and uninstall select the first Node on PATH (${shell})`, { skip: process.platform !== 'win32' }, async t => {
+    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass'];
+    try {
+      await exec(shell, [...args, '-Command', '$PSVersionTable.PSVersion.ToString()'], { timeout: 20_000 });
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      t.skip(`${shell} is unavailable`);
+      return;
+    }
+
+    const home = mkdtempSync(join(tmpdir(), 'codex-hud online 中文 '));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const log = join(home, 'calls');
+    const recoveryManager = join(home, 'release.mjs');
+    const wrapper = join(home, 'offline-entry.ps1');
+    const alternateBin = join(home, 'second Node location');
+    const alternateNode = join(alternateBin, 'node.exe');
+    mkdirSync(alternateBin);
+    writeFileSync(alternateNode, 'The second Node must not run');
+    writeFileSync(join(alternateBin, 'codex.cmd'), '@exit /b 17\r\n');
+    writeFileSync(recoveryManager, manager);
+    writeFileSync(wrapper, `
+$ErrorActionPreference = 'Stop'
+$nodes = @((Get-Command node -CommandType Application).Source)
+if ($nodes[0] -ne $env:FIXTURE_NODE -or $nodes -notcontains $env:FIXTURE_ALT_NODE) {
+    throw "Expected two Node paths in order, got $nodes"
+}
 function Invoke-WebRequest {
     param([switch]$UseBasicParsing, $Uri, $OutFile, $TimeoutSec)
-    if ($Uri -ne '${rawBase}/scripts/install.ps1') { throw "Unexpected URL: $Uri" }
-    [IO.File]::WriteAllText($OutFile, '& node $env:FIXTURE_RELEASE $args[0]')
-}
-& $env:FIXTURE_UNINSTALL
-`);
-  const env = {
-    ...process.env, CODEX_HOME: home, FIXTURE_CALLS: log, FIXTURE_RELEASE: recoveryManager,
-    FIXTURE_UNINSTALL: fileURLToPath(new URL('../uninstall.ps1', import.meta.url)),
-  };
-  for (const [version, pending] of [[2, true], [3, true], [3, false]]) {
-    writeFileSync(join(home, 'codex-hud-statusline.json'), JSON.stringify({ version, ...(pending && { pending }) }));
-    for (const supported of [undefined, 3]) {
-      const runtime = managedRuntime(home, supported);
-      rmSync(log, { force: true });
-      await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wrapper], {
-        env, timeout: 20_000,
-      });
-      const called = supported ? join(runtime, 'scripts', 'manage.mjs') : recoveryManager;
-      assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), [called, 'uninstall']);
+    if ($Uri -eq '${rawBase}/scripts/install.ps1') {
+        Copy-Item -LiteralPath $env:FIXTURE_INSTALL -Destination $OutFile
+    } elseif ($Uri -eq 'https://github.com/yuwenlong/codex-hud/releases/latest/download/codex-hud.zip') {
+        [IO.File]::WriteAllText($OutFile, 'release archive fixture')
+    } else {
+        throw "Unexpected URL: $Uri"
     }
-  }
-});
+}
+function Expand-Archive {
+    param($LiteralPath, $DestinationPath)
+    $manager = Join-Path $DestinationPath 'codex-hud/scripts/manage.mjs'
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $manager)) | Out-Null
+    Copy-Item -LiteralPath $env:FIXTURE_RELEASE -Destination $manager
+}
+& $env:FIXTURE_ENTRY
+`);
+    const installer = fileURLToPath(new URL('../scripts/install.ps1', import.meta.url));
+    const uninstaller = fileURLToPath(new URL('../uninstall.ps1', import.meta.url));
+    const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH';
+    const env = {
+      ...process.env, CODEX_HOME: home, FIXTURE_CALLS: log, FIXTURE_RELEASE: recoveryManager,
+      FIXTURE_INSTALL: installer, FIXTURE_NODE: process.execPath, FIXTURE_ALT_NODE: alternateNode,
+      [pathKey]: [dirname(process.execPath), alternateBin, process.env[pathKey]].join(delimiter),
+    };
+    async function launch(entry) {
+      rmSync(log, { force: true });
+      await exec(shell, [...args, '-File', wrapper], {
+        env: { ...env, FIXTURE_ENTRY: entry }, timeout: 20_000,
+      });
+      return JSON.parse(readFileSync(log, 'utf8'));
+    }
+
+    await t.test('online install', async () => {
+      const [script, action] = await launch(installer);
+      assert.equal(action, 'install');
+      assert.ok(script.endsWith(join('package', 'codex-hud', 'scripts', 'manage.mjs')), script);
+    });
+    for (const [version, pending] of [[2, true], [3, true], [3, false]]) {
+      await t.test(`v${version} ${pending ? 'pending' : 'finalized'} backup`, async () => {
+        writeFileSync(join(home, 'codex-hud-statusline.json'), JSON.stringify({ version, ...(pending && { pending }) }));
+        managedRuntime(home);
+        const [script, action] = await launch(uninstaller);
+        assert.equal(action, 'uninstall');
+        assert.ok(script.endsWith(join('package', 'codex-hud', 'scripts', 'manage.mjs')), script);
+
+        const runtime = managedRuntime(home, 3);
+        assert.deepEqual(await launch(uninstaller), [join(runtime, 'scripts', 'manage.mjs'), 'uninstall']);
+      });
+    }
+  });
+}
 
 test('PowerShell online entry points are ASCII for Windows PowerShell 5.1', () => {
   for (const name of ['../scripts/install.ps1', '../uninstall.ps1']) {

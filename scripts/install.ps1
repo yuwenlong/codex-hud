@@ -49,7 +49,7 @@ param(
         }
     }
 
-    $node = (Get-Command node -CommandType Application -ErrorAction SilentlyContinue).Source
+    $node = (Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     if (-not $node) {
         throw 'codex-hud: Node.js 22 or newer is required on PATH.'
     }

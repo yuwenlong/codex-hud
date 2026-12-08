@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmod, cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -52,7 +52,10 @@ async function nativeFixture(t) {
   const code = `
 if (process.argv[2] === 'signal-fixture') process.kill(process.pid, 'SIGTERM');
 else {
-  process.stdout.write(JSON.stringify(process.argv.slice(2)));
+  const argv = JSON.stringify(process.argv.slice(2));
+  const argvFile = process.env.CODEX_HUD_TEST_ARGV_FILE;
+  if (argvFile) require('node:fs').writeFileSync(argvFile, argv);
+  else process.stdout.write(argv);
   process.exitCode = 23;
 }
 `;
@@ -114,18 +117,19 @@ test('the interactive terminal forwards exactly the native Codex arguments', asy
   const { cwd, env: fixtureEnv } = await nativeFixture(t);
   const env = { ...fixtureEnv, TERM: 'xterm-256color', CODEX_HUD_BYPASS: '0' };
   const cli = fileURLToPath(new URL('../bin/codex-hud.mjs', import.meta.url));
-  for (const nativeArgs of [
+  for (const [index, nativeArgs] of [
     [],
     ['--no-daemon', '-C', 'folder with spaces', '-c', 'model_reasoning_effort="high"', '命令 & with "quotes"'],
     ['--remote=unix:///somewhere', 'use remote'],
     ['-c', 'tui.status_line=["model"]'],
-  ]) {
-    const result = await launchInPty(cli, nativeArgs, { cwd, env });
+  ].entries()) {
+    // ConPTY can repaint the same output more than once.
+    const argvFile = join(cwd, `argv-${index}.json`);
+    const result = await launchInPty(cli, nativeArgs, { cwd, env: { ...env, CODEX_HUD_TEST_ARGV_FILE: argvFile } });
     assert.equal(result.exitCode, 23, result.output);
     assert.doesNotMatch(result.output, /launching Codex directly/u);
     if (!nativeArgs.length && process.platform !== 'win32') assert.match(result.output, /\x1b\[\?1049h/u);
-    const output = stripVTControlCharacters(result.output.replaceAll('\x1b[0 q', '')).trim();
-    assert.deepEqual(JSON.parse(output), nativeArgs);
+    assert.deepEqual(JSON.parse(await readFile(argvFile, 'utf8')), nativeArgs);
   }
 });
 

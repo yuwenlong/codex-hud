@@ -52,6 +52,8 @@ node "%CODEX_HUD_CLI%" launch --
 
 安装器从 GitHub 最新正式发行版下载 `codex-hud.zip`，并将运行文件放在 `$CODEX_HOME/codex-hud`，默认为 `~/.codex/codex-hud`。若使用自定义 `CODEX_HOME`，请在运行安装器、卸载器等命令前导出该变量，安装、启动和卸载都使用同一个值。
 
+首次安装时，Codex HUD 会先备份用户级的 `tui.alternate_screen`、`tui.status_line` 和 `tui.terminal_title` 原值，再将 HUD 的显示设置写入 `$CODEX_HOME/config.toml`。从受管的 v0.2.8 安装升级时，会沿用原有的状态栏备份，并保存另外两项的用户级原值。
+
 下载发行包遇到临时连接故障或 HTTP 429、503 等响应时，安装器会自动重试。如果开头的脚本下载失败，重新运行同一条命令即可。
 
 Bash 和 Zsh 的在线命令会为运行它的 shell 配置启动入口。Windows 使用当前用户的 PowerShell 全宿主配置文件。已有的 `codex` 别名和函数优先。重新运行同一条安装命令可以更新 Codex HUD。首次安装时若想手动启动，可导出 `CODEX_HUD_SHELL=none` 后安装，再使用[显式启动命令](#诊断与显式启动)。若当前终端已加载 Codex HUD，设置 `CODEX_HUD_SHELL=none` 并重装后可新开终端，或在当前 Bash 或 Zsh 运行 `CODEX_HUD_BYPASS=1 codex`。
@@ -66,7 +68,7 @@ Bash 和 Zsh 的在线命令会为运行它的 shell 配置启动入口。Window
 
 从 [GitHub v0.2.6 发行包](https://github.com/yuwenlong/codex-hud/releases/download/v0.2.6/codex-hub.zip)运行旧版卸载器。这适用于所有旧版本和不完整的安装。下方命令会先核对发行包的 SHA-256。
 
-旧版卸载器会保留你另外放入旧运行目录的文件。旧预设仍生效时会还原状态栏备份，后来手动修改的值会保留。Codex HUD 应用预设前会备份迁移后的状态栏。其余 Codex 配置和会话仍保存在原目录。如果希望原生 Codex 继续显示自定义状态栏，可在安装后重新设定 `tui.status_line`。
+旧版卸载器会保留你另外放入旧运行目录的文件。旧预设仍生效时会还原状态栏备份，后来手动修改的值会保留。Codex HUD 应用预设前会备份迁移后的显示设置。其余 Codex 配置和会话仍保存在原目录。
 
 ### Bash 或 Zsh（Linux、macOS、WSL）
 
@@ -116,9 +118,9 @@ Codex Hub 和 Codex HUD 在修改同一个配置目录或启动文件时会使�
 
 ## 使用 HUD
 
-输入 `codex` 新建会话。运行 `codex resume` 可选择会话，也可以直接指定会话 ID 恢复。启动器调用 `PATH` 上的 Codex，界面覆盖仅对本次启动生效。`codex exec`、`codex app-server`、帮助和没有终端的调用保持原生行为。显式指定 `--no-alt-screen`、`--remote`，或为本次启动自定义终端标题或状态栏时，也会走原生 CLI。
+输入 `codex` 新建会话。运行 `codex resume` 可选择会话，也可以直接指定会话 ID 恢复。启动器将原始参数传给 `PATH` 上的 Codex。Codex 从配置读取 HUD 的三项显示设置，按自己的规则选择后端，并照常处理用户显式传入的选项和 `-c` 覆盖。同一会话可以同时使用共享后台 app-server 和多行 HUD。`codex exec`、`codex app-server`、帮助和没有终端的调用保持原生行为。显式指定 `--no-alt-screen`、`--remote`，或为本次启动自定义终端标题或状态栏时，也会走原生 CLI。
 
-Codex CLI 0.170.0 对带命令行界面覆盖的会话使用内嵌的 app-server。若本次需要沿用原有的共享后台服务器设置，可在 Bash 或 Zsh 运行 `CODEX_HUD_BYPASS=1 codex`，或在 PowerShell 运行 `& (Get-Command codex -CommandType Application | Select-Object -First 1).Source`。
+在 Bash 或 Zsh 中运行 `CODEX_HUD_BYPASS=1 codex`，或在 PowerShell 中运行 `& (Get-Command codex -CommandType Application | Select-Object -First 1).Source`，即可直接启动 Codex。直接启动仍会读取已保存的显示设置。终端标题可能显示会话 ID，原生状态栏也可能显示已配置的项目。
 
 基础行显示当前模型与推理档位、工作区与 Git 分支、Codex 版本、上下文用量和系统内存。终端支持 OSC 8 时，可点击工作区名称打开本地目录。内存取自 Codex 所处环境，例如 WSL。记录用量后会出现词元行，有数据时区分非缓存输入、输出和缓存输入。当前回合的一条文本响应完成并记下可配对的用量和时段后，词元行会显示最近输出速率（`tok/s`），按文本输出耗时估算，扣除推理词元。符合条件的企业会话在 Codex 提供估算费用时会显示该值。
 
@@ -197,7 +199,9 @@ irm https://raw.githubusercontent.com/yuwenlong/codex-hud/main/uninstall.ps1 | i
 powershell -NoProfile -Command "irm https://raw.githubusercontent.com/yuwenlong/codex-hud/main/uninstall.ps1 | iex"
 ```
 
-卸载器清理受管的启动入口与运行文件。状态栏仍由 Codex HUD 管理时会还原备份，后来手动改过的值会保留。结束后请新开 shell。若安装或卸载被强制终止且重试提示锁仍存在，请确认相关进程已经退出，删除报错路径指向的空锁目录，然后重试原命令。
+卸载器清理受管的启动入口与运行文件。仍与 HUD 预设一致的显示设置会逐项还原，后来手动修改的项目会保留。结束后请新开 shell。若安装或卸载被强制终止且重试提示锁仍存在，请确认相关进程已经退出，删除报错路径指向的空锁目录，然后重试原命令。
+
+若安装器或卸载器报告无法确认配置写入结果，请保留当前配置并核对 `$CODEX_HOME/codex-hud-statusline.json` 中的原值，将该备份改名留存后重新运行卸载器以保留现值（需要重新应用 HUD 预设时，再运行正常的安装命令）。
 
 存在完整的本地安装时，卸载器会直接使用本地文件。如果需要下载发行包来恢复不完整的安装，卸载器会自动重试临时故障。
 
@@ -220,13 +224,14 @@ node .\scripts\manage.mjs install
 
 ## 开发和测试
 
-在源码目录用 `npm ci --ignore-scripts` 准备依赖。之后直接在交互终端中从源码目录运行一条命令，就能看到当前代码的 HUD。
+在源码目录用 `npm ci --ignore-scripts` 准备依赖。在交互终端中，两条命令应使用同一个 `CODEX_HOME`，可选临时目录或自己的 Codex 配置目录。若该目录还未配置 HUD 的三项显示设置，先运行 `install`，再运行 `launch` 体验当前代码。
 
 ```sh
+node ./bin/codex-hud.mjs install
 node ./bin/codex-hud.mjs launch --
 ```
 
-这条命令会从当前源码目录启动本机已安装的 Codex，运行期间自动刷新活动数据。修改渲染代码后重新运行该命令即可看到变化。
+CLI 的 `install` 命令只配置三项显示设置。`launch` 从当前源码目录启动本机已安装的 Codex，运行期间自动刷新活动数据。修改渲染代码后重新运行 `launch` 即可看到变化。若要从源码目录完整安装或升级运行文件及 shell 启动入口，请按[手动安装步骤](#从-zip-手动安装)运行 `node ./scripts/manage.mjs install`。
 
 ```sh
 npm test

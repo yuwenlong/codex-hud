@@ -16,8 +16,13 @@ const legacyStatusLine = [
   'model-with-reasoning', 'project-name', 'git-branch', 'context-used',
   'five-hour-limit', 'weekly-limit', 'task-progress',
 ];
+const previousStatusLine = [
+  'model-with-reasoning', 'project-name', 'git-branch', 'codex-version', 'context-used', 'five-hour-limit',
+  'weekly-limit', 'total-input-tokens', 'total-output-tokens', 'estimated-thread-cost', 'task-progress',
+];
+const hudOptions = { status_line: STATUS_LINE, terminal_title: ['thread-id'], alternate_screen: 'always' };
 const mockServer = String.raw`
-const { createReadStream, mkdirSync, readFileSync, writeFileSync, writeSync } = require('node:fs');
+const { appendFileSync, createReadStream, mkdirSync, readFileSync, writeFileSync, writeSync } = require('node:fs');
 const { join } = require('node:path');
 const { createInterface } = require('node:readline');
 const file = join(process.env.CODEX_HOME, 'config.toml');
@@ -30,19 +35,33 @@ createInterface({ input: createReadStream(null, { fd: 0 }) }).on('line', line =>
       mkdirSync(join(process.env.CODEX_HOME, 'codex-hud'), { recursive: true });
     }
     const config = JSON.parse(readFileSync(file, 'utf8'));
-    const layer = { name: { type: 'user', file }, version: '1', config };
+    const layer = { name: { type: 'user', file }, version: JSON.stringify(config), config };
     reply({ result: { config, layers: [layer] } });
   }
-  if (method === 'config/value/write') {
+  if (method === 'config/batchWrite' || method === 'config/value/write') {
     if (process.env.CODEX_HUD_TEST_REJECT_WRITE) {
-      reply({ error: { code: -32600, message: 'fixture refused footer write' } });
+      reply({ error: { code: -32600, message: 'fixture refused footer write', data: { config_write_error_code: 'configValidationError' } } });
       return;
     }
+    const edits = method === 'config/batchWrite' ? params.edits : [params];
     const config = JSON.parse(readFileSync(file, 'utf8'));
-    if (params.value === null) delete config.tui.status_line;
-    else config.tui.status_line = params.value;
+    if (params.filePath !== file || params.expectedVersion !== JSON.stringify(config) || !Array.isArray(edits) || !edits.length ||
+        !edits.every(({ keyPath, mergeStrategy }) => mergeStrategy === 'replace' &&
+          ['tui.status_line', 'tui.terminal_title', 'tui.alternate_screen'].includes(keyPath))) {
+      reply({ error: { code: -32602, message: 'unexpected fixture config edit' } });
+      return;
+    }
+    if (process.env.CODEX_HUD_TEST_WRITE_LOG) {
+      appendFileSync(process.env.CODEX_HUD_TEST_WRITE_LOG, JSON.stringify({ method, edits }) + '\n');
+    }
+    for (const { keyPath, value } of edits) {
+      const key = keyPath.slice('tui.'.length);
+      if (value === null) delete config.tui[key];
+      else config.tui[key] = value;
+    }
     writeFileSync(file, JSON.stringify(config));
-    reply({ result: { status: 'ok' } });
+    if (process.env.CODEX_HUD_TEST_LOSE_WRITE_RESPONSE) process.exit(0);
+    reply({ result: { status: 'ok', version: JSON.stringify(config), filePath: file, overriddenMetadata: null } });
   }
 });
 `;
@@ -100,6 +119,41 @@ function assertSuccess(result) {
 
 const bundledHost = ['linux', 'darwin', 'win32'].includes(process.platform)
   && ['x64', 'arm64'].includes(process.arch);
+
+test('installs all HUD options in one write and preserves a later title edit on uninstall', async t => {
+  const { temp, runtime, config, original, manage } = await fixture(t);
+  const log = join(temp, 'config edits');
+  const additionalEnv = { CODEX_HUD_TEST_WRITE_LOG: log };
+  assertSuccess(manage('install', { additionalEnv }));
+  const installed = JSON.parse(await readFile(config, 'utf8'));
+  assert.deepEqual(installed, { tui: { ...original.tui, ...hudOptions } });
+
+  await writeFile(config, JSON.stringify({ tui: { ...installed.tui, terminal_title: [] } }));
+  assertSuccess(manage('uninstall', { source: runtime, additionalEnv }));
+  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), { tui: { ...original.tui, terminal_title: [] } });
+  const writes = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(writes.map(({ method, edits }) => [method, edits.map(edit => edit.keyPath).sort()]), [
+    ['config/batchWrite', ['tui.alternate_screen', 'tui.status_line', 'tui.terminal_title']],
+    ['config/batchWrite', ['tui.alternate_screen', 'tui.status_line']],
+  ]);
+});
+
+for (const [name, path] of [['runtime manager', 'scripts/manage.mjs'], ['CLI', 'bin/codex-hud.mjs']]) {
+  test(`${name} reconnects to verify a display write after the server exits without a response`, async t => {
+    const { temp, runtime, config, original, run } = await fixture(t);
+    const log = join(temp, 'config edits');
+    const entry = join(root, path);
+    assertSuccess(run(entry, ['install'], {
+      CODEX_HUD_TEST_LOSE_WRITE_RESPONSE: '1', CODEX_HUD_TEST_WRITE_LOG: log,
+    }));
+    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), { tui: { ...original.tui, ...hudOptions } });
+    assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1);
+    const installedEntry = name === 'runtime manager' ? join(runtime, path) : entry;
+    assertSuccess(run(installedEntry, ['uninstall'], { CODEX_HUD_TEST_LOSE_WRITE_RESPONSE: '1', CODEX_HUD_TEST_WRITE_LOG: log }));
+    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), original);
+    assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 2);
+  });
+}
 
 for (const [state, contents] of [
   ['codex-hub-statusline.json', '{"version":1,"original":["model"],"applied":["project-name"]}'],
@@ -401,17 +455,17 @@ async function clearInterruptedLocks(home) {
   for (const name of sharedLockNames) await rmdir(join(home, name));
 }
 
-async function legacyInstallation(t) {
+async function legacyInstallation(t, { version = '0.1.1', statusLine = legacyStatusLine } = {}) {
   const installed = await fixture(t);
   const { runtime, config, backup, original, manage } = installed;
-  await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: legacyStatusLine } }));
   assertSuccess(manage('install'));
-  const metadata = join(runtime, 'package.json');
-  await writeFile(metadata, JSON.stringify({ ...JSON.parse(await readFile(metadata, 'utf8')), version: '0.1.1' }));
+  await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: statusLine } }));
+  await rm(backup);
+  await writeFile(join(runtime, 'package.json'), JSON.stringify({ name: 'codex-hud', version }));
   return {
     ...installed,
     async saveLegacyBackup() {
-      await writeFile(backup, JSON.stringify({ version: 1, original: original.tui.status_line, applied: legacyStatusLine }));
+      await writeFile(backup, JSON.stringify({ version: 1, original: original.tui.status_line, applied: statusLine }));
     },
   };
 }
@@ -428,8 +482,8 @@ async function installBeforeTerminalDependencies(t) {
   for (const file of files) await cp(join(root, file), join(runtime, file));
   await writeFile(join(runtime, 'package.json'), JSON.stringify({ name: 'codex-hud', version: '0.1.2' }));
   await writeFile(join(runtime, '.codex-hud-managed'), ['codex-hud-runtime-v1', ...files, ''].join('\n'));
-  await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: STATUS_LINE } }));
-  await writeFile(backup, JSON.stringify({ version: 1, original: original.tui.status_line, applied: STATUS_LINE }));
+  await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: legacyStatusLine } }));
+  await writeFile(backup, JSON.stringify({ version: 1, original: original.tui.status_line, applied: legacyStatusLine }));
   return installed;
 }
 
@@ -545,10 +599,24 @@ test('retries upgrading an owned v0.1.1 footer after the app-server rejects the 
   assertSuccess(manage('install'));
   const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
   assert.equal(run(cli, ['--version']).output.trim(), version);
-  assert.ok(JSON.parse(await readFile(config, 'utf8')).tui.status_line.includes('codex-version'));
-  assert.deepEqual(JSON.parse(await readFile(backup, 'utf8')).original, original.tui.status_line);
+  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')).tui, { ...original.tui, ...hudOptions });
+  assert.deepEqual(JSON.parse(await readFile(backup, 'utf8')).entries.status_line.original, original.tui.status_line);
   assertSuccess(manage('uninstall', { source: runtime }));
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), original);
+});
+
+test('upgrades an owned v0.2.8 footer and restores the original terminal options', async t => {
+  const { runtime, config, original, manage, saveLegacyBackup } = await legacyInstallation(t, {
+    version: '0.2.8', statusLine: previousStatusLine,
+  });
+  const before = { tui: { ...original.tui, terminal_title: [], alternate_screen: 'never' } };
+  await writeFile(config, JSON.stringify({ tui: { ...before.tui, status_line: previousStatusLine } }));
+  await saveLegacyBackup();
+
+  assertSuccess(manage('install'));
+  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')).tui, { ...before.tui, ...hudOptions });
+  assertSuccess(manage('uninstall', { source: runtime }));
+  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), before);
 });
 
 test('uninstall restores the original footer when upgrade is interrupted at runtime publication', async (t) => {
@@ -566,14 +634,18 @@ test('uninstall restores the original footer when upgrade is interrupted at runt
   await assert.rejects(lstat(runtime), { code: 'ENOENT' });
 });
 
-test('keeps an unowned v0.1.1 footer during an upgrade', async (t) => {
-  const { config, backup, original, manage } = await legacyInstallation(t);
-  assertSuccess(manage('install'));
-  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')).tui.status_line, legacyStatusLine);
-  await assert.rejects(lstat(backup), { code: 'ENOENT' });
-  assertSuccess(manage('uninstall'));
-  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), { tui: { ...original.tui, status_line: legacyStatusLine } });
-});
+for (const [version, statusLine] of [['0.1.1', legacyStatusLine], ['0.2.8', previousStatusLine]]) {
+  test(`keeps unowned v${version} settings during an upgrade`, async t => {
+    const { config, backup, original, manage } = await legacyInstallation(t, { version, statusLine });
+    const edited = { tui: { ...original.tui, status_line: statusLine, terminal_title: [] } };
+    await writeFile(config, JSON.stringify(edited));
+    assertSuccess(manage('install'));
+    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), edited);
+    await assert.rejects(lstat(backup), { code: 'ENOENT' });
+    assertSuccess(manage('uninstall'));
+    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), edited);
+  });
+}
 
 test('preserves footer edits and the first backup across repeated installs', async (t) => {
   const { config, backup, original, manage } = await fixture(t);
@@ -588,19 +660,21 @@ test('preserves footer edits and the first backup across repeated installs', asy
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), custom);
 });
 
-test('an upgrade preserves footer edits when the first install needed no backup', async (t) => {
+test('a reinstall preserves footer edits when the first install claimed no options', async (t) => {
   const { runtime, config, backup, original, manage } = await fixture(t);
-  await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: STATUS_LINE } }));
+  await writeFile(config, JSON.stringify({ tui: { ...original.tui, ...hudOptions } }));
   assertSuccess(manage('install'));
-  await assert.rejects(lstat(backup), { code: 'ENOENT' });
+  const saved = await readFile(backup, 'utf8');
+  assert.deepEqual(JSON.parse(saved), { version: 3, entries: {} });
 
-  const custom = { tui: { ...original.tui, status_line: ['project-name'] } };
+  const custom = { tui: { ...original.tui, ...hudOptions, status_line: ['project-name'] } };
   await writeFile(config, JSON.stringify(custom));
   assertSuccess(manage('install'));
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), custom);
-  await assert.rejects(lstat(backup), { code: 'ENOENT' });
+  assert.equal(await readFile(backup, 'utf8'), saved);
   assertSuccess(manage('uninstall'));
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), custom);
+  await assert.rejects(lstat(backup), { code: 'ENOENT' });
   await assert.rejects(lstat(runtime), { code: 'ENOENT' });
 });
 
@@ -635,8 +709,8 @@ test('restores a legacy footer backup without removing a manual copy', async (t)
   const { runtime, config, backup, original, manage } = await fixture(t);
   await mkdir(runtime);
   await writeFile(join(runtime, 'package.json'), 'manual copy');
-  await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: STATUS_LINE } }));
-  await writeFile(backup, JSON.stringify({ version: 1, original: original.tui.status_line, applied: STATUS_LINE }));
+  await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: previousStatusLine } }));
+  await writeFile(backup, JSON.stringify({ version: 1, original: original.tui.status_line, applied: previousStatusLine }));
   const result = manage('install');
   assert.equal(result.status, 1, result.output);
   assert.match(result.output, /codex-hud/);
@@ -667,7 +741,7 @@ test('failed footer configuration leaves install retryable and uninstall keeps t
   assert.match(install.output, /fixture refused footer write/);
   await assert.rejects(lstat(runtime), { code: 'ENOENT' });
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), original);
-  assert.deepEqual(JSON.parse(await readFile(backup, 'utf8')).original, original.tui.status_line);
+  assert.deepEqual(JSON.parse(await readFile(backup, 'utf8')).entries.status_line.original, original.tui.status_line);
 
   assertSuccess(manage('install'));
   const firstBackup = JSON.stringify(JSON.parse(await readFile(backup, 'utf8')), null, 2) + '\n\n';
@@ -690,11 +764,14 @@ test('resumes a pending footer after the first install is interrupted at publica
   assert.equal(interrupted.status, 86, interrupted.output);
   assert.equal((await lstat(runtime)).isDirectory(), true);
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), original);
-  assert.deepEqual(JSON.parse(await readFile(backup, 'utf8')).original, original.tui.status_line);
+  const pending = JSON.parse(await readFile(backup, 'utf8'));
+  assert.equal(pending.version, 3);
+  assert.equal(pending.pending, true);
+  assert.deepEqual(pending.entries.status_line.original, original.tui.status_line);
 
   await clearInterruptedLocks(home);
   assertSuccess(manage('install'));
-  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')).tui.status_line, STATUS_LINE);
+  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')).tui, { ...original.tui, ...hudOptions });
   assertSuccess(manage('uninstall', { source: runtime }));
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), original);
 });
@@ -702,9 +779,10 @@ test('resumes a pending footer after the first install is interrupted at publica
 for (const withBackup of [true, false]) {
   test(`an interrupted local uninstall restores files ${withBackup ? 'from the previous directory' : 'split across staging'}`, async (t) => {
     const { temp, home, runtime, config, backup, original, manage, run } = await fixture(t);
-    const installed = { tui: { ...original.tui, status_line: STATUS_LINE } };
+    const installed = { tui: { ...original.tui, ...hudOptions } };
     if (!withBackup) await writeFile(config, JSON.stringify(installed));
     assertSuccess(manage('install'));
+    if (!withBackup) await rm(backup);
     const first = 'root note.txt';
     const files = new Map([
       [first, Buffer.from([0x00, 0xff, 0x11, 0x0a])],
@@ -795,6 +873,50 @@ require('node:module').syncBuiltinESMExports();
   assert.equal((await readdir(home)).some(name => name.startsWith('.codex-hud-runtime-')), false);
 });
 
+for (const [name, script, managed] of [
+  ['runtime manager with owned options', 'scripts/manage.mjs', true],
+  ['runtime manager without owned options', 'scripts/manage.mjs', false],
+  ['CLI without an uninstall transaction ID', 'bin/codex-hud.mjs', true],
+]) {
+  test(`reinstall starts fresh after backup removal is busy in the ${name}`, async t => {
+    const { temp, runtime, original, config, backup, run } = await fixture(t);
+    const configAfterUninstall = { tui: { ...original.tui, terminal_title: [], alternate_screen: 'never' } };
+    const installed = { tui: { ...configAfterUninstall.tui, ...hudOptions } };
+    const fromSource = join(root, script);
+    const fromRuntime = script === 'scripts/manage.mjs' ? join(runtime, script) : fromSource;
+    await writeFile(config, JSON.stringify(managed ? configAfterUninstall : installed));
+    assertSuccess(run(fromSource, ['install']));
+    if (!managed) await writeFile(config, JSON.stringify(configAfterUninstall));
+
+    const preload = join(temp, 'simulate busy backup.cjs');
+    await writeFile(preload, `
+const fs = require('node:fs').promises;
+const { rm } = fs;
+fs.rm = (path, ...args) => {
+  if (require('node:path').basename(path) === ${JSON.stringify(backupName)}) {
+    throw Object.assign(new Error('backup busy'), { code: 'EBUSY' });
+  }
+  return rm(path, ...args);
+};
+require('node:module').syncBuiltinESMExports();
+`);
+    const firstUninstall = run(fromRuntime, ['uninstall'], {}, ['--require', preload]);
+    assert.equal(firstUninstall.status, 1, firstUninstall.output);
+    assert.match(firstUninstall.output, /backup busy/u);
+    assert.equal((await lstat(backup)).isFile(), true);
+    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), configAfterUninstall);
+    if (script === 'scripts/manage.mjs') assert.equal((await lstat(fromRuntime)).isFile(), true);
+
+    const edited = { tui: { ...configAfterUninstall.tui, status_line: ['project-name'] } };
+    await writeFile(config, JSON.stringify(edited));
+    assertSuccess(run(fromSource, ['install']));
+    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), installed);
+    assertSuccess(run(fromRuntime, ['uninstall']));
+    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), edited);
+    await assert.rejects(lstat(backup), { code: 'ENOENT' });
+  });
+}
+
 for (const withExtras of [true, false]) {
   test(`reinstall finishes the prior uninstall ${withExtras ? 'before' : 'after'} its backup was removed`, async (t) => {
     const { temp, home, runtime, config, backup, original, manage, run } = await fixture(t);
@@ -833,7 +955,7 @@ require('node:module').syncBuiltinESMExports();
     }
     assertSuccess(manage('install'));
     assert.deepEqual(JSON.parse(await readFile(config, 'utf8')).tui.status_line, STATUS_LINE);
-    assert.deepEqual(JSON.parse(await readFile(backup, 'utf8')).original, original.tui.status_line);
+    assert.deepEqual(JSON.parse(await readFile(backup, 'utf8')).entries.status_line.original, original.tui.status_line);
     if (withExtras) assert.equal(await readFile(note, 'utf8'), 'user data');
     assert.equal((await readdir(home)).some(name => name.startsWith('.codex-hud-runtime-')), false);
   });
@@ -843,9 +965,10 @@ for (const withBackup of [true, false]) {
   test(`a recovered uninstall preserves a newer manual backup ${withBackup ? 'with identical original bytes' : 'when it never owned a backup'}`, async (t) => {
     const { temp, home, runtime, config, backup, original, manage, run } = await fixture(t);
     if (!withBackup) {
-      await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: STATUS_LINE } }));
+      await writeFile(config, JSON.stringify({ tui: { ...original.tui, ...hudOptions } }));
     }
     assertSuccess(manage('install'));
+    if (!withBackup) await rm(backup);
     const firstBackup = withBackup ? await readFile(backup, 'utf8') : null;
     const preload = join(temp, 'interrupt before uninstall commit.cjs');
     await writeFile(preload, `

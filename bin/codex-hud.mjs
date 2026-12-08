@@ -9,9 +9,9 @@ const usage = `Codex HUD
 
 node ./bin/codex-hud.mjs <命令>
 
-  install    配置 Codex CLI 原生状态栏
-  uninstall 还原安装前的状态栏设置
-  doctor     检查当前状态栏设置
+  install    应用 Codex HUD 的终端设置
+  uninstall 还原安装前的终端设置
+  doctor     检查 Codex HUD 的终端设置
   preview    离线预览活动视图
   status     查看活动快照
   watch      持续查看活动，按 Ctrl+C 退出
@@ -22,16 +22,18 @@ status 和 watch 接受 --cwd <目录> 或 --thread <会话 ID>。
 
 const commands = new Set(['install', 'uninstall', 'doctor', 'preview', 'status', 'watch']);
 const terminal = process.stdout.isTTY && process.env.TERM !== 'dumb';
-const noFooterToRestore = '当前无需还原状态栏设置。';
+const noTerminalSettingsToRestore = '当前无需还原终端设置。';
 
 function outputOptions() {
   return { color: Boolean(terminal && !process.env.NO_COLOR && process.stdout.hasColors()), width: process.stdout.columns };
 }
 
-function printDoctor({ installed, overridden, statusLine } = {}) {
-  console.log(installed ? 'Codex HUD 状态栏已配置。' : 'Codex HUD 状态栏待配置。');
-  console.log(`tui.status_line = ${statusLine == null ? '（未设置）' : JSON.stringify(statusLine)}`);
-  if (overridden) console.log('当前生效的状态栏由其他配置层覆盖。');
+function printDoctor({ installed, overridden, statusLine, terminalTitle, alternateScreen } = {}) {
+  console.log(installed ? 'Codex HUD 的终端设置已就绪。' : 'Codex HUD 的终端设置待配置。');
+  for (const [key, value] of Object.entries({ status_line: statusLine, terminal_title: terminalTitle, alternate_screen: alternateScreen })) {
+    console.log(`tui.${key} = ${value == null ? '（未设置）' : JSON.stringify(value)}`);
+  }
+  if (overridden) console.log('其他配置层覆盖了部分终端设置。');
 }
 
 async function watch(connect, readFrame) {
@@ -149,7 +151,7 @@ async function main() {
 
   if (home === null) {
     if (command === 'doctor') printDoctor();
-    else console.log(noFooterToRestore);
+    else console.log(noTerminalSettingsToRestore);
     return;
   }
 
@@ -157,19 +159,19 @@ async function main() {
   let connection;
   const client = {
     async request(method, params) {
-      connection ??= await connect(home);
+      if (!connection || connection.closed) connection = await connect(home);
       return connection.request(method, params);
     },
   };
   try {
     if (command === 'install') {
       const { changed } = await install(client, home);
-      console.log(changed ? '已配置 Codex HUD 状态栏。请重新打开 Codex。' : 'Codex HUD 状态栏已配置。');
+      console.log(changed ? '已应用 Codex HUD 的终端设置。请重新打开 Codex。' : '已检查 Codex HUD 的终端设置。');
     } else if (command === 'uninstall') {
       const { changed, preserved } = await uninstall(client, home);
-      if (changed) console.log('已还原安装前的状态栏。请重新打开 Codex。');
-      else if (preserved) console.log('已卸载。继续使用您后来设置的状态栏。');
-      else console.log(noFooterToRestore);
+      if (changed) console.log('已还原 Codex HUD 管理的终端设置。请重新打开 Codex。');
+      else if (preserved) console.log('已卸载。继续使用您后来修改的终端设置。');
+      else console.log(noTerminalSettingsToRestore);
     } else {
       printDoctor(await doctor(client, home));
     }

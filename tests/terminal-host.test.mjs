@@ -44,6 +44,163 @@ test('matches the live Codex footer to its terminal title and composer', () => {
   assert.equal(inspectFooter(narrow, abbreviated(firstId), 1).model, undefined);
 });
 
+test('keeps the native managed footer metrics separate from arbitrary workspace and usage fields', () => {
+  const lines = [
+    '› Ask Codex to do anything',
+    '',
+    `  ${firstId} · GPT-6.2-Sol default · Context 23% used · Tasks 1/3 · 5h 29% left · weekly 5% left · 0.174.0`
+      + ' · weekly 90% left · 跨行项目 · 9.8.7 · feature/native-status · 12.34K in · 90 out · ~$0.000042',
+    '  ← for agents · ? for shortcuts',
+  ];
+  const footer = inspectFooter(lines, abbreviated(firstId), 0);
+  assert.equal(footer?.threadId, firstId);
+  assert.equal(footer?.model, 'GPT-6.2-Sol');
+  assert.equal(footer?.reasoning, 'default');
+  assert.equal(footer?.contextPercent, 23);
+  assert.deepEqual(footer?.taskProgress, { completed: 1, total: 3 });
+  assert.deepEqual(footer?.limits, { fiveHour: { remainingPercent: 29 }, weekly: { remainingPercent: 5 } });
+  assert.equal(footer?.version, '0.174.0');
+  assert.equal(inspectFooter(lines, abbreviated(secondId), 0), undefined);
+  assert.equal(inspectFooter(lines, 'Ready · project', 0), undefined);
+  assert.equal(inspectFooter(lines.toSpliced(3, 1, '  enter select · esc back'), abbreviated(firstId), 0), undefined);
+  const overridden = lines.toSpliced(2, 1, `  ${firstId} · 0.174.0 · custom project · 0 in · 0 out`);
+  assert.equal(inspectFooter(overridden, abbreviated(firstId), 0), undefined);
+  const projectNamedLikeModal = lines.toSpliced(2, 1,
+    `  ${firstId} · GPT-6.2-Sol default · Context 23% used · 0.174.0 ·`,
+    '  enter select · esc back');
+  assert.equal(inspectFooter(projectNamedLikeModal, abbreviated(firstId), 0)?.version, '0.174.0');
+  const projectNamedLikeUsage = lines.toSpliced(2, 1,
+    `  ${firstId} · GPT-6.2-Sol default · Context 23% used · 0.174.0 · Reports · 12 out`,
+    '  Archive May · 20 in · 40 out');
+  assert.equal(inspectFooter(projectNamedLikeUsage, abbreviated(firstId), 0)?.version, '0.174.0');
+  assert.equal(inspectFooter(projectNamedLikeUsage.slice(0, -1), abbreviated(firstId), 0)?.version, '0.174.0');
+  const projectWithEllipsis = lines.toSpliced(2, 2,
+    `  ${firstId} · GPT-6.2-Sol default · Context 23% used · 0.174.0 · Archive…`,
+    '  · feature/archive · 0 in · 0 out');
+  assert.equal(inspectFooter(projectWithEllipsis, abbreviated(firstId), 0)?.version, '0.174.0');
+  const foldedProjectWithEllipsis = lines.toSpliced(2, 1,
+    `  ${firstId} · GPT-6.2-Sol default · Context 23% used · 0.174.0 · Archive…`,
+    '  Drafts · feature/archive · 0 in · 0 out');
+  assert.equal(inspectFooter(foldedProjectWithEllipsis, abbreviated(firstId), 0)?.version, '0.174.0');
+  assert.equal(inspectFooter(foldedProjectWithEllipsis.slice(0, -1), abbreviated(firstId), 0)?.version, '0.174.0');
+});
+
+test('matches the managed native footer across narrow Codex 0.174 rows', async t => {
+  const { Terminal } = require('@xterm/headless');
+  for (const [cols, model, rows] of [
+    [42, 'GPT-6.2-Sol', [
+      `  ${firstId} ·`,
+      '  GPT-6.2-Sol default · Context 0% used ·',
+      '  0.174.0 · weekly 90% left · 跨行项目 an…',
+    ]],
+    [51, 'GPT-6.2-Sol', [
+      `  ${firstId} · GPT-6.2-`,
+      '  Sol default · Context 0% used · 0.174.0 · weekly',
+      '  90% left · 跨行项目 and a long project label · 0…',
+    ]],
+    [76, 'GPT-6.2-Sol', [
+      `  ${firstId} · GPT-6.2-Sol default · Context 0%`,
+      '  used · 0.174.0 · weekly 90% left · 跨行项目 and a long project label · 0',
+      '  in · 0 out',
+    ]],
+    [48, 'local-provider-custom-model', [
+      `  ${firstId} · local-`,
+      '  provider-custom-model default · Context 0%',
+      '  used · 0.174.0 · 0 in · 0 out',
+    ]],
+    [56, 'gpt-5.1-codex-max', [
+      `  ${firstId} · gpt-5.1-codex-`,
+      '  max default · Context 0% used · 0.174.0 · 0 in · 0 out',
+    ]],
+    [51, 'Local Research-', [
+      `  ${firstId} · Local`,
+      '  Research-',
+      '  default · Context 0% used · 0.174.0',
+    ]],
+    [56, 'Local Custom- Research', [
+      `  ${firstId} · Local Custom-`,
+      '  Research default · Context 0% used · 0.174.0 · 0 in',
+      '  · 0 out',
+    ]],
+  ]) {
+    const lines = ['› Ask Codex to do anything', '─'.repeat(cols), ...rows, '  ← for agents · ? for shortcuts'];
+    const terminal = new Terminal({ cols, rows: lines.length, allowProposedApi: true });
+    t.after(() => terminal.dispose());
+    const draw = lines.map((line, index) => `\x1b[${index + 1};1H${line}`).join('');
+    terminal.write('\x1b[?1049h' + draw + '\x1b[1;3H');
+    await onceWrite(terminal);
+    const { footer } = readScreen(terminal, true, abbreviated(firstId));
+    assert.equal(footer?.threadId, firstId, rows.join('\n'));
+    assert.equal(footer?.end, lines.length - 1);
+    assert.equal(footer?.model, model);
+    assert.equal(footer?.reasoning, 'default');
+    assert.equal(footer?.contextPercent, 0);
+    assert.equal(footer?.version, '0.174.0');
+    assert.equal(footer?.limits, undefined);
+  }
+});
+
+test('keeps F2 controls visible when a partial redraw leaves the managed native footer above them', async t => {
+  const { Terminal } = require('@xterm/headless');
+  for (const [cols, footerRows] of [
+    [76, [
+      `  ${firstId} · GPT-6.2-Sol default · Context 0%`,
+      '  used · 0.174.0 · workshop · 0 in · 0 out',
+    ]],
+    [76, [
+      `  ${firstId} · GPT-6.2-Sol default · Context 0%`,
+      '  used · 0.174.0 · workshop · 0 in · 0 out',
+      '  · ~$0.000042',
+    ]],
+    [42, [
+      `  ${firstId} ·`,
+      '  GPT-6.2-Sol default · Context 0% used ·',
+      '  0.174.0 · workshop · 0 in · 0 out',
+    ]],
+    [42, [
+      `  ${firstId} ·`,
+      '  GPT-6.2-Sol default · Context 0% used ·',
+      '  0.174.0 · weekly 90% left · 跨行项目 an…',
+    ]],
+    [51, [
+      `  ${firstId} · GPT-6.2-`,
+      '  Sol default · Context 0% used · 0.174.0 · weekly',
+      '  90% left · 跨行项目 and a long project label · 0…',
+    ]],
+  ]) {
+    const lines = ['› Ask Codex to do anything', '─'.repeat(cols), ...footerRows, '  ← for agents · ? for shortcuts'];
+    const terminal = new Terminal({ cols, rows: lines.length, allowProposedApi: true });
+    t.after(() => terminal.dispose());
+    const draw = lines.map((line, index) => `\x1b[${index + 1};1H${line}`).join('');
+    terminal.write('\x1b[?1049h' + draw + '\x1b[1;3H');
+    await onceWrite(terminal);
+    const before = readScreen(terminal, true, abbreviated(firstId));
+    assert.equal(before.footer?.end, lines.length - 1, before.plain.join('\n'));
+
+    for (const controls of ['  k keep & next · esc dismiss & close · ^o copy', '  p open activity history']) {
+      const visible = controls.slice(0, cols);
+      terminal.write(`\x1b[${lines.length};1H\x1b[K${visible}\x1b[?25l`);
+      await onceWrite(terminal);
+      const frame = readScreen(terminal, false, abbreviated(firstId));
+      assert.equal(frame.plain.at(-1), visible);
+      assert.equal(frame.footer, undefined, frame.plain.join('\n'));
+    }
+  }
+});
+
+test('rejects a managed footer longer than the native status area', () => {
+  const lines = [
+    '› Ask Codex to do anything',
+    '',
+    `  ${firstId} · GPT-6.2-Sol default · Context 23% used · 0.174.0`,
+    '  · An arbitrary project name',
+    '  that continues across rows',
+    '  · feature/archive',
+    '  p open activity history',
+  ];
+  assert.equal(inspectFooter(lines, abbreviated(firstId), 0), undefined);
+});
+
 test('passes through only valid native task progress counts', () => {
   const lines = task => ['› Ask Codex to do anything', '', '  ' + firstId + ' · GPT-6.2-Astra high · ' + task];
   const valid = inspectFooter(lines('Tasks 2/3'), abbreviated(firstId), 0);

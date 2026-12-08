@@ -31,6 +31,8 @@ lines.on('line', line => {
     setTimeout(() => reply({ id, result: { params, args: process.argv.slice(2) } }), params.delay)
   } else if (method === 'failure') {
     reply({ id, error: { code: -32600, message: '\u001b[31mnot ready\u001b[0m' } })
+  } else if (method === 'config/batchWrite') {
+    reply({ id, error: { code: -32600, message: 'stale version', data: { config_write_error_code: 'configVersionConflict' } } })
   } else if (method === 'capabilities') {
     reply({ id, result: capabilities })
   }
@@ -90,6 +92,13 @@ test('initializes over stdio and matches out-of-order replies', async t => {
 test('enables the experimental protocol only when requested', async t => {
   const { client } = await fixture(t, { experimentalApi: true })
   assert.deepEqual(await client.request('capabilities'), { experimentalApi: true })
+})
+
+test('exposes the structured configuration write error reason', async t => {
+  const { client } = await fixture(t)
+  await assert.rejects(client.request('config/batchWrite', { edits: [] }), {
+    code: -32600, configWriteErrorCode: 'configVersionConflict',
+  })
 })
 
 test('an optional request can time out while the app server stays open', { timeout: 1500 }, async t => {

@@ -87,7 +87,7 @@ test('fresh Codex home reports empty state without creating the directory', (t) 
   for (const [command, message] of [
     ['status', /没有.*会话/],
     ['watch', /没有.*会话/],
-    ['doctor', /tui\.status_line = （未设置）/],
+    ['doctor', /tui\.status_line = （未设置）\s+tui\.terminal_title = （未设置）\s+tui\.alternate_screen = （未设置）/],
     ['uninstall', /无需还原/],
   ]) {
     const result = run([command]);

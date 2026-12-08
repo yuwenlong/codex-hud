@@ -85,18 +85,25 @@
         return $true
     }
 
-    function Test-PendingFooterMigration {
+    function Test-BackupNeedsRecoveryRelease {
         if (-not (Test-ManagedItem $backup $false)) { return $false }
         try {
-            $metadata = Get-Content -LiteralPath $backup -Encoding UTF8 -Raw | ConvertFrom-Json
-            return $metadata.version -eq 2
+            $version = (Get-Content -LiteralPath $backup -Encoding UTF8 -Raw | ConvertFrom-Json).version
         } catch {
             return $false
         }
+        if (($version -isnot [int] -and $version -isnot [long]) -or $version -notin 2, 3) { return $false }
+        try {
+            $metadata = Get-Content -LiteralPath (Join-Path $runtime 'package.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+            $supportedVersion = $metadata.configBackupVersion
+            return -not (($supportedVersion -is [int] -or $supportedVersion -is [long]) -and $supportedVersion -ge $version)
+        } catch {
+            return $true
+        }
     }
 
-    # A legacy runtime cannot restore both possible values from a pending footer migration.
-    if ((Test-LocalRuntime) -and -not (Test-PendingFooterMigration)) {
+    # Older runtimes cannot read backups written by newer installers.
+    if ((Test-LocalRuntime) -and -not (Test-BackupNeedsRecoveryRelease)) {
         $node = (Get-Command node -CommandType Application -ErrorAction SilentlyContinue).Source
         if (-not $node) {
             throw 'codex-hud: Node.js 22 or newer is required on PATH.'

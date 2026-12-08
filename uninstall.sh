@@ -42,15 +42,18 @@ main() {
       echo 'codex-hud: Node.js 22 or newer is required on PATH.' >&2
       exit 1
     fi
-    # A legacy runtime cannot restore both possible values from a pending footer migration.
+    # Older runtimes cannot read backups written by newer installers.
     if [[ ! -f "$backup" || -L "$backup" ]] || ! node -e '
-      try {
-        const backup = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
-        process.exitCode = backup?.version === 2 ? 0 : 1;
-      } catch {
-        process.exitCode = 1;
-      }
-    ' -- "$backup"; then
+      const { readFileSync } = require("node:fs");
+      const read = path => {
+        try { return JSON.parse(readFileSync(path, "utf8")); }
+        catch { return null; }
+      };
+      const version = read(process.argv[1])?.version;
+      const supportedVersion = read(process.argv[2])?.configBackupVersion;
+      process.exitCode = [2, 3].includes(version) &&
+        !(Number.isInteger(supportedVersion) && supportedVersion >= version) ? 0 : 1;
+    ' -- "$backup" "$runtime/package.json"; then
       exec node "$manager" uninstall
     fi
   fi

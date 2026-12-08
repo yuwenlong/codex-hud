@@ -86,6 +86,49 @@ test('the CLI passes non-interactive arguments and exit status to the native Cod
   }
 });
 
+async function launchInPty(cli, nativeArgs, { cwd, env }) {
+  const { spawn } = require('node-pty');
+  const pty = spawn(process.execPath, [cli, 'launch', '--', ...nativeArgs], { cwd, env, name: env.TERM, cols: 400, rows: 24 });
+  let output = '';
+  const dataSubscription = pty.onData(data => { output += data; });
+  let timer;
+  let exitSubscription;
+  try {
+    const exit = await new Promise((resolveExit, reject) => {
+      exitSubscription = pty.onExit(resolveExit);
+      timer = setTimeout(() => {
+        try { pty.kill(); } catch {}
+        reject(new Error('Codex did not exit under the terminal'));
+      }, 7000);
+    });
+    return { ...exit, output };
+  } finally {
+    clearTimeout(timer);
+    exitSubscription?.dispose();
+    dataSubscription.dispose();
+    closePtyHandle(pty);
+  }
+}
+
+test('the interactive terminal forwards exactly the native Codex arguments', async t => {
+  const { cwd, env: fixtureEnv } = await nativeFixture(t);
+  const env = { ...fixtureEnv, TERM: 'xterm-256color', CODEX_HUD_BYPASS: '0' };
+  const cli = fileURLToPath(new URL('../bin/codex-hud.mjs', import.meta.url));
+  for (const nativeArgs of [
+    [],
+    ['--no-daemon', '-C', 'folder with spaces', '-c', 'model_reasoning_effort="high"', '命令 & with "quotes"'],
+    ['--remote=unix:///somewhere', 'use remote'],
+    ['-c', 'tui.status_line=["model"]'],
+  ]) {
+    const result = await launchInPty(cli, nativeArgs, { cwd, env });
+    assert.equal(result.exitCode, 23, result.output);
+    assert.doesNotMatch(result.output, /launching Codex directly/u);
+    if (!nativeArgs.length && process.platform !== 'win32') assert.match(result.output, /\x1b\[\?1049h/u);
+    const output = stripVTControlCharacters(result.output.replaceAll('\x1b[0 q', '')).trim();
+    assert.deepEqual(JSON.parse(output), nativeArgs);
+  }
+});
+
 test('an unavailable PTY dependency falls back before changing Codex arguments or input', async t => {
   const { cwd, env: fixtureEnv } = await nativeFixture(t);
   const env = { ...fixtureEnv, NODE_PATH: '', TERM: 'xterm-256color', CODEX_HUD_BYPASS: '0' };
@@ -94,29 +137,6 @@ test('an unavailable PTY dependency falls back before changing Codex arguments o
   }
   const cli = join(cwd, 'bin', 'codex-hud.mjs');
   const nativeArgs = ['-C', 'folder with spaces', '命令 & with "quotes"'];
-  const { spawn } = require('node-pty');
-  async function launchFixture() {
-    const pty = spawn(process.execPath, [cli, 'launch', '--', ...nativeArgs], { cwd, env, name: env.TERM, cols: 100, rows: 24 });
-    let output = '';
-    const dataSubscription = pty.onData(data => { output += data; });
-    let timer;
-    let exitSubscription;
-    try {
-      const exit = await new Promise((resolveExit, reject) => {
-        exitSubscription = pty.onExit(resolveExit);
-        timer = setTimeout(() => {
-          try { pty.kill(); } catch {}
-          reject(new Error('Codex did not exit under the terminal'));
-        }, 7000);
-      });
-      return { ...exit, output };
-    } finally {
-      clearTimeout(timer);
-      exitSubscription?.dispose();
-      dataSubscription.dispose();
-      closePtyHandle(pty);
-    }
-  }
   const xterm = join(cwd, 'node_modules', '@xterm', 'headless');
   const pty = join(cwd, 'node_modules', 'node-pty');
   for (const [index, brokenDependency] of [
@@ -130,14 +150,14 @@ test('an unavailable PTY dependency falls back before changing Codex arguments o
       await writeFile(join(xterm, 'index.js'), 'module.exports = { Terminal: class { dispose() {} } };');
     }
     if (brokenDependency) await writeFile(join(pty, 'index.js'), brokenDependency);
-    const result = await launchFixture();
+    const result = await launchInPty(cli, nativeArgs, { cwd, env });
     assert.equal(result.exitCode, 23, result.output);
     assert.equal(result.output.match(/launching Codex directly/g)?.length, 1, result.output);
     assert.ok(result.output.includes(JSON.stringify(nativeArgs)), result.output);
     assert.doesNotMatch(result.output, /tui\.status_line|tui\.alternate_screen/u);
   }
   await writeFile(join(pty, 'index.js'), 'module.exports.spawn = () => { throw new Error("Ordinary PTY error"); };');
-  const failure = await launchFixture();
+  const failure = await launchInPty(cli, nativeArgs, { cwd, env });
   assert.equal(failure.exitCode, 1, failure.output);
   assert.match(failure.output, /Ordinary PTY error/u);
   assert.doesNotMatch(failure.output, /launching Codex directly/u);

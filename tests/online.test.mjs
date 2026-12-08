@@ -26,13 +26,14 @@ appendFileSync(process.env.FIXTURE_CALLS, JSON.stringify(process.argv.slice(1)) 
 process.exit(Number(process.env.FIXTURE_STATUS ?? 0));
 `;
 
-function managedRuntime(home) {
+function managedRuntime(home, configBackupVersion) {
   const runtime = join(home, 'codex-hud');
   for (const name of manifest.trim().split('\n').slice(1)) {
     const path = join(runtime, name);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, name === 'scripts/manage.mjs' ? manager : '');
   }
+  writeFileSync(join(runtime, 'package.json'), JSON.stringify({ configBackupVersion }));
   writeFileSync(join(runtime, marker), manifest);
   return runtime;
 }
@@ -610,6 +611,31 @@ test('Bash online uninstall uses the release for a pending footer migration with
   assert.deepEqual(readdirSync(run.temp), []);
 });
 
+for (const pending of [true, false]) {
+  test(`Bash uninstall chooses a compatible runtime for a ${pending ? 'pending' : 'finalized'} v3 backup`, bashOnly, async t => {
+    const run = await fixture(t);
+    const backup = join(run.home, 'codex-hud-statusline.json');
+    writeFileSync(backup, JSON.stringify({
+      version: 3, ...(pending && { pending }), entries: { terminal_title: { original: [], applied: ['thread-id'] } },
+    }));
+
+    managedRuntime(run.home);
+    const recovered = await run.launch('uninstall.sh');
+    assert.equal(recovered.status, 0, recovered.stderr);
+    const [[recoveryManager, recoveryAction]] = run.calls();
+    assert.equal(recoveryAction, 'uninstall');
+    assert.ok(recoveryManager.startsWith(`${run.temp}/`), recoveryManager);
+    assert.deepEqual(readdirSync(run.temp), []);
+
+    const currentRuntime = managedRuntime(run.home, 3);
+    const before = run.downloads().length;
+    const local = await run.launch('uninstall.sh', { FIXTURE_INSTALL_URL: 'fixture:partial', FIXTURE_ARCHIVE_URL: '' });
+    assert.equal(local.status, 0, local.stderr);
+    assert.deepEqual(run.calls().at(-1), [join(currentRuntime, 'scripts', 'manage.mjs'), 'uninstall']);
+    assert.deepEqual(run.downloads().slice(before).map(args => args.at(-1)), [`${rawBase}/uninstall.sh`]);
+  });
+}
+
 test('Bash online uninstall preserves errors from the complete local runtime', bashOnly, async t => {
   const run = await fixture(t);
   const runtime = managedRuntime(run.home);
@@ -650,6 +676,39 @@ test('Bash online uninstall ignores a manager absent from the ownership manifest
   }
   assert.equal((await run.launch('uninstall.sh', { CODEX_HOME: join(run.root, 'absent') })).status, 0);
   assert.equal(readFileSync(script, 'utf8'), manager);
+});
+
+test('PowerShell uninstall chooses a compatible runtime for v2 and v3 backups', { skip: process.platform !== 'win32' }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'codex-hud online 中文 '));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const log = join(home, 'calls');
+  const recoveryManager = join(home, 'release.mjs');
+  const wrapper = join(home, 'offline-uninstall.ps1');
+  writeFileSync(recoveryManager, manager);
+  writeFileSync(wrapper, `
+function Invoke-WebRequest {
+    param([switch]$UseBasicParsing, $Uri, $OutFile, $TimeoutSec)
+    if ($Uri -ne '${rawBase}/scripts/install.ps1') { throw "Unexpected URL: $Uri" }
+    [IO.File]::WriteAllText($OutFile, '& node $env:FIXTURE_RELEASE $args[0]')
+}
+& $env:FIXTURE_UNINSTALL
+`);
+  const env = {
+    ...process.env, CODEX_HOME: home, FIXTURE_CALLS: log, FIXTURE_RELEASE: recoveryManager,
+    FIXTURE_UNINSTALL: fileURLToPath(new URL('../uninstall.ps1', import.meta.url)),
+  };
+  for (const [version, pending] of [[2, true], [3, true], [3, false]]) {
+    writeFileSync(join(home, 'codex-hud-statusline.json'), JSON.stringify({ version, ...(pending && { pending }) }));
+    for (const supported of [undefined, 3]) {
+      const runtime = managedRuntime(home, supported);
+      rmSync(log, { force: true });
+      await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wrapper], {
+        env, timeout: 20_000,
+      });
+      const called = supported ? join(runtime, 'scripts', 'manage.mjs') : recoveryManager;
+      assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), [called, 'uninstall']);
+    }
+  }
 });
 
 test('PowerShell online entry points are ASCII for Windows PowerShell 5.1', () => {

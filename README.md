@@ -54,6 +54,8 @@ node "%CODEX_HUD_CLI%" launch --
 
 The installer downloads `codex-hud.zip` from the latest published GitHub release and installs the runtime under `$CODEX_HOME/codex-hud`, which defaults to `~/.codex/codex-hud`. Export a custom `CODEX_HOME` before running the installer or uninstaller, using the same value for installation, launch, and removal.
 
+On a first install, Codex HUD backs up the user-level values of `tui.alternate_screen`, `tui.status_line`, and `tui.terminal_title` before applying its display settings to `$CODEX_HOME/config.toml`. A managed upgrade from v0.2.8 carries forward the original status-line backup and saves the user-level values of the other two settings.
+
 The installer retries temporary connection errors and HTTP failures such as 429 or 503 while downloading the release. If the initial script download fails, run the same command again.
 
 The Bash and Zsh command configures the shell that runs it. On Windows the installer uses the current user's all-hosts PowerShell profile. Existing `codex` aliases and functions retain priority. Run the same installation command again to update Codex HUD. For a first install with manual startup, export `CODEX_HUD_SHELL=none` and use the [explicit launcher](#diagnostics-and-explicit-launcher). If you reinstall with `CODEX_HUD_SHELL=none` after loading Codex HUD, open a new terminal or run `CODEX_HUD_BYPASS=1 codex` in the current Bash or Zsh.
@@ -68,7 +70,7 @@ Exit your Codex Hub sessions before uninstalling. Use the same `CODEX_HOME` thro
 
 Run the old uninstaller from the [GitHub v0.2.6 release ZIP](https://github.com/yuwenlong/codex-hud/releases/download/v0.2.6/codex-hub.zip) for any Codex Hub version, including incomplete installations. The commands verify the ZIP's SHA-256 before extraction.
 
-The old uninstaller keeps files you added separately to the old runtime directory. It restores its saved status line if its preset is still in use and preserves later edits. Codex HUD saves the resulting status line before applying its preset. Your other Codex settings and sessions stay in the same directory. You can reapply a custom `tui.status_line` after installation to keep using it in native Codex.
+The old uninstaller keeps files you added separately to the old runtime directory. It restores its saved status line if its preset is still in use and preserves later edits. Codex HUD backs up the resulting display settings before applying its presets. Your other Codex settings and sessions stay in the same directory.
 
 ### Bash or Zsh (Linux, macOS, WSL)
 
@@ -118,9 +120,9 @@ After the old uninstaller succeeds, close the old shell. In a fresh shell, renam
 
 ## Use the HUD
 
-Run `codex` for a new session. Run `codex resume` to pick a session, or pass its ID to resume it directly. The launcher starts the Codex executable on `PATH` and applies display overrides to that invocation only. `codex exec`, `codex app-server`, help, and commands without a terminal use the original CLI behavior. An explicit `--no-alt-screen`, `--remote`, or custom terminal title or status line override also uses the original CLI.
+Run `codex` for a new session. Run `codex resume` to pick a session, or pass its ID to resume it directly. The launcher starts the Codex executable on `PATH` with your original arguments. Codex reads the three HUD display settings from its configuration and selects the backend according to its own rules, including any flags or `-c` overrides you pass explicitly. A session can use the shared background app-server and the multi-line HUD together. `codex exec`, `codex app-server`, help, and commands without a terminal use the original CLI behavior. An explicit `--no-alt-screen`, `--remote`, or custom terminal title or status line override also uses the original CLI.
 
-Codex CLI 0.170.0 uses its embedded app-server for sessions with command-line display overrides. To use your usual shared background server settings for a session, run `CODEX_HUD_BYPASS=1 codex` in Bash or Zsh, or run `& (Get-Command codex -CommandType Application | Select-Object -First 1).Source` in PowerShell.
+To launch Codex directly, run `CODEX_HUD_BYPASS=1 codex` in Bash or Zsh, or run `& (Get-Command codex -CommandType Application | Select-Object -First 1).Source` in PowerShell. Direct launches still use the saved display settings. The terminal title can show the thread ID, and the native footer can show the configured status items.
 
 The compact rows show the current model and reasoning effort, workspace and Git branch, Codex version, context usage, and system memory. Terminals with OSC 8 support can open the local directory from the workspace name. Memory reflects the environment where Codex runs, including WSL. The token row appears when usage is recorded and breaks out uncached input, output, and cached input where available. Once a completed text response in the current turn has matching usage and timing records, the row shows its approximate output rate in `tok/s` using the text's duration and excluding reasoning tokens. Codex may report estimated costs for eligible Enterprise sessions.
 
@@ -199,7 +201,9 @@ irm https://raw.githubusercontent.com/yuwenlong/codex-hud/main/uninstall.ps1 | i
 powershell -NoProfile -Command "irm https://raw.githubusercontent.com/yuwenlong/codex-hud/main/uninstall.ps1 | iex"
 ```
 
-The uninstaller removes the managed launcher and installation. It restores a saved status line when Codex HUD still owns the setting and keeps any later edits. Open a new shell when finished. To recover from a force-stopped operation that reports a lock, confirm the installer has exited, remove the empty lock directory named in the error, and rerun the command.
+The uninstaller removes the managed launcher and installation. It restores each display setting to its previous state if it still matches the HUD preset and preserves later edits to individual settings. Open a new shell when finished. To recover from a force-stopped operation that reports a lock, confirm the installer has exited, remove the empty lock directory named in the error, and rerun the command.
+
+If the installer or uninstaller reports that it could not confirm a configuration write, keep the current configuration, check the original values in `$CODEX_HOME/codex-hud-statusline.json`, rename the backup to retain it, and rerun the uninstaller to preserve the current values (run the usual installer afterward if you want to reapply the HUD presets).
 
 The uninstaller uses a complete local installation when available. If it needs to download the release to recover an incomplete installation, it retries temporary failures.
 
@@ -222,13 +226,14 @@ node .\scripts\manage.mjs install
 
 ## Develop and test
 
-Install the dependencies in this checkout with `npm ci --ignore-scripts`. Then launch Codex with the current code in one command, from the checkout in an interactive terminal.
+Install the dependencies in this checkout with `npm ci --ignore-scripts`. In an interactive terminal, use the same `CODEX_HOME` for both commands below. You can use a temporary directory or your own Codex configuration directory. If the HUD display settings still need to be configured, run `install` first, then run `launch` to try the current code.
 
 ```sh
+node ./bin/codex-hud.mjs install
 node ./bin/codex-hud.mjs launch --
 ```
 
-This command starts your installed Codex CLI from the checkout and refreshes activity automatically. Rerun it after editing the renderer to see the new code.
+The CLI's `install` command only configures the three display settings. The `launch` command starts your installed Codex CLI from the checkout and refreshes activity automatically. Rerun `launch` after editing the renderer to see the new code. For a full local install or upgrade of the runtime and shell integration, run `node ./scripts/manage.mjs install` as described in the [manual installation steps](#install-manually-from-zip).
 
 ```sh
 npm test

@@ -139,7 +139,7 @@ async function configure(directory, home, command, { publish, upgrade = false, e
   let connection;
   const client = {
     async request(method, params) {
-      connection ??= await openClient({ env: { ...process.env, CODEX_HOME: home } });
+      if (!connection || connection.closed) connection = await openClient({ env: { ...process.env, CODEX_HOME: home } });
       return connection.request(method, params);
     },
   };
@@ -149,10 +149,10 @@ async function configure(directory, home, command, { publish, upgrade = false, e
     });
     if (result.changed) {
       console.log(command === 'install'
-        ? '已配置 Codex 原生状态栏。'
-        : '已还原安装前的状态栏。请重新打开 Codex。');
+        ? '已应用 Codex HUD 的终端设置。'
+        : '已还原 Codex HUD 管理的终端设置。请重新打开 Codex。');
     } else if (result.preserved) {
-      console.log('继续使用您后来设置的状态栏。');
+      console.log('继续使用您后来修改的终端设置。');
     }
   } finally {
     connection?.close();

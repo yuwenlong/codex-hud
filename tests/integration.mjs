@@ -33,30 +33,41 @@ function createWorkspace(t, { linkedHome = false } = {}) {
   };
 }
 
-test('native Codex config preserves settings and restores the status line in a linked Codex home', (t) => {
+test('native Codex config preserves settings and restores all three HUD options in a linked Codex home', (t) => {
   const { config, run } = createWorkspace(t, { linkedHome: true });
-  writeFileSync(config, '# 原有配置\r\n[tui]\r\nnotifications = false\r\nstatus_line = ["model"]\r\n');
+  writeFileSync(config, '# 原有配置\r\n[tui]\r\nnotifications = false\r\nstatus_line = ["model"]\r\nterminal_title = []\r\nalternate_screen = "never"\r\n');
 
   run('install');
   run('install');
   const installed = readFileSync(config, 'utf8');
-  assert.match(installed, /status_line\s*=\s*\[[^\]]*"model-with-reasoning"[^\]]*"context-used"[^\]]*\]/s);
-  assert.match(run('doctor'), /tui\.status_line = \[[^\]]*"model-with-reasoning"/);
+  const statusLine = [...installed.match(/status_line\s*=\s*\[([^\]]*)\]/)[1].matchAll(/"([^"]+)"/g)].map(([, item]) => item);
+  assert.deepEqual(statusLine, [
+    'thread-id', 'model-with-reasoning', 'context-used', 'task-progress', 'five-hour-limit', 'weekly-limit',
+    'codex-version', 'project-name', 'git-branch', 'total-input-tokens', 'total-output-tokens', 'estimated-thread-cost',
+  ]);
+  assert.match(installed, /terminal_title\s*=\s*\[\s*"thread-id"\s*,?\s*\]/);
+  assert.match(installed, /alternate_screen\s*=\s*"always"/);
+  const doctor = run('doctor');
+  assert.match(doctor, /tui\.status_line = \[[^\]]*"model-with-reasoning"/);
+  assert.match(doctor, /tui\.terminal_title = \["thread-id"\]/);
+  assert.match(doctor, /tui\.alternate_screen = "always"/);
 
   run('uninstall');
   const restored = readFileSync(config, 'utf8');
   assert.match(restored, /status_line\s*=\s*\[\s*"model"\s*,?\s*\]/);
+  assert.match(restored, /terminal_title\s*=\s*\[\s*\]/);
+  assert.match(restored, /alternate_screen\s*=\s*"never"/);
   assert.match(restored, /notifications\s*=\s*false/);
   assert.match(restored, /# 原有配置/);
 });
 
-test('uninstall removes a status line introduced by Codex HUD', (t) => {
+test('uninstall removes HUD options introduced by Codex HUD', (t) => {
   const { config, run } = createWorkspace(t);
   writeFileSync(config, '[tui]\nnotifications = false\n');
   run('install');
   run('uninstall');
   const restored = readFileSync(config, 'utf8');
-  assert.doesNotMatch(restored, /status_line/);
+  assert.doesNotMatch(restored, /status_line|terminal_title|alternate_screen/);
   assert.match(restored, /notifications\s*=\s*false/);
 });
 

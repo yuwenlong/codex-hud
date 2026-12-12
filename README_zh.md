@@ -138,11 +138,21 @@ Codex Hub 和 Codex HUD 在修改同一个配置目录或启动文件时会使�
 
 ## 诊断与显式启动
 
-未加载 shell 接入配置时，也可以显式启动。用 `doctor` 检查当前生效的状态栏设置，`status` 打印一次活动快照，`watch` 每 2.5 秒刷新一次，`preview` 查看示例数据。对话框打开或终端太窄时，Codex 会回到原生显示。
+未加载 shell 接入配置时，也可以显式启动。用 `doctor` 检查当前生效的三项显示设置，`status` 打印一次活动快照，`watch` 每 2.5 秒刷新一次，`preview` 查看示例数据。对话框打开或终端太窄时，Codex 会回到原生显示。
+
+若升级提示因缺少 `codex-hud-statusline.json` 而保留了当前显示设置，请在出现问题的工作目录中执行下方对应 shell 的 `doctor` 命令，保持 `CODEX_HOME` 与安装时一致。若 `doctor` 提示其他配置层覆盖了显示设置，请先检查该配置层。
+
+如果升级提示缺少备份，且 `doctor` 显示终端设置待配置、没有其他配置层覆盖，可按需应用 HUD 预设。将同一命令中的 `doctor` 换成 `install`，即可备份即将改动的用户级显示设置并应用预设。再运行 `doctor`，确认设置已就绪后重新启动 Codex。
 
 ### Bash 或 Zsh
 
-安装或重开 Codex 后仍看到 `model · project · branch ...` 原生单行时，先在 Codex 中运行 `/exit`，从退出时打印的恢复命令中复制会话 ID。若当前终端与安装时配置的 shell 和启动文件一致，在原终端运行以下命令，将 `SESSION_ID` 替换为刚复制的 ID。
+```bash
+if [ -n "${CODEX_HOME-}" ]; then export CODEX_HOME; fi
+codex_hud_cli="${CODEX_HOME:-$HOME/.codex}/codex-hud/bin/codex-hud.mjs"
+node "$codex_hud_cli" doctor
+```
+
+显示设置已就绪但仍看到 `model · project · branch ...` 原生单行时，先在 Codex 中运行 `/exit`，从退出时打印的恢复命令中复制会话 ID。若当前终端与安装时配置的 shell 和启动文件一致，在原终端运行以下命令，将 `SESSION_ID` 替换为刚复制的 ID。
 
 ```bash
 if [ -n "${CODEX_HOME-}" ]; then export CODEX_HOME; fi
@@ -157,9 +167,9 @@ command env "CODEX_HOME=${CODEX_HOME:-$HOME/.codex}" \
 ```
 
 ```bash
+if [ -n "${CODEX_HOME-}" ]; then export CODEX_HOME; fi
 codex_hud_cli="${CODEX_HOME:-$HOME/.codex}/codex-hud/bin/codex-hud.mjs"
 node "$codex_hud_cli" launch --
-node "$codex_hud_cli" doctor
 node "$codex_hud_cli" status
 node "$codex_hud_cli" watch --cwd "/path/to/my project"
 node "$codex_hud_cli" preview
@@ -170,8 +180,13 @@ node "$codex_hud_cli" preview
 ```powershell
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
 $codexHudCli = Join-Path $codexHome 'codex-hud\bin\codex-hud.mjs'
-node "$codexHudCli" launch --
 node "$codexHudCli" doctor
+```
+
+```powershell
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$codexHudCli = Join-Path $codexHome 'codex-hud\bin\codex-hud.mjs'
+node "$codexHudCli" launch --
 node "$codexHudCli" status
 node "$codexHudCli" watch --cwd 'C:\Projects\My Project'
 node "$codexHudCli" preview

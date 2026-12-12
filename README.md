@@ -140,11 +140,21 @@ The layout draws on Claude HUD and agy-hud's alignment and expanded default. [Cl
 
 ## Diagnostics and explicit launcher
 
-The explicit launcher works without shell activation. `doctor` checks the effective status line setting. `status` prints one activity snapshot, `watch` polls every 2.5 seconds, and `preview` shows sample HUD data. Codex's original display remains available when a dialog is open or the terminal is too narrow for an embedded HUD.
+The explicit launcher works without shell activation. `doctor` checks the three effective display settings. `status` prints one activity snapshot, `watch` polls every 2.5 seconds, and `preview` shows sample HUD data. Codex's original display remains available when a dialog is open or the terminal is too narrow for an embedded HUD.
+
+If an upgrade reports that it kept your display settings because `codex-hud-statusline.json` is missing, run `doctor` from the affected workspace using the same `CODEX_HOME` as the installation. Use the command for your shell below. If `doctor` reports an override, check that configuration layer first.
+
+If the upgrade reported a missing backup, the settings need configuration, and no other layer overrides them, you can apply the HUD presets. Run the same command with `install` in place of `doctor` to back up the user-level values that will change and apply the presets. Run `doctor` again and restart Codex once the settings are ready.
 
 ### Bash or Zsh
 
-If you still see a single `model · project · branch ...` line after installing or reopening Codex, run `/exit` in Codex and copy `SESSION_ID` from the resume command that Codex prints. Run the following in the existing terminal when it matches the configured shell and startup file. Use the session ID you just copied.
+```bash
+if [ -n "${CODEX_HOME-}" ]; then export CODEX_HOME; fi
+codex_hud_cli="${CODEX_HOME:-$HOME/.codex}/codex-hud/bin/codex-hud.mjs"
+node "$codex_hud_cli" doctor
+```
+
+If the settings are ready and you still see a single `model · project · branch ...` line, run `/exit` in Codex and copy `SESSION_ID` from the resume command that Codex prints. Run the following in the existing terminal when it matches the configured shell and startup file. Use the session ID you just copied.
 
 ```bash
 if [ -n "${CODEX_HOME-}" ]; then export CODEX_HOME; fi
@@ -159,9 +169,9 @@ command env "CODEX_HOME=${CODEX_HOME:-$HOME/.codex}" \
 ```
 
 ```bash
+if [ -n "${CODEX_HOME-}" ]; then export CODEX_HOME; fi
 codex_hud_cli="${CODEX_HOME:-$HOME/.codex}/codex-hud/bin/codex-hud.mjs"
 node "$codex_hud_cli" launch --
-node "$codex_hud_cli" doctor
 node "$codex_hud_cli" status
 node "$codex_hud_cli" watch --cwd "/path/to/my project"
 node "$codex_hud_cli" preview
@@ -172,8 +182,13 @@ node "$codex_hud_cli" preview
 ```powershell
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
 $codexHudCli = Join-Path $codexHome 'codex-hud\bin\codex-hud.mjs'
-node "$codexHudCli" launch --
 node "$codexHudCli" doctor
+```
+
+```powershell
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$codexHudCli = Join-Path $codexHome 'codex-hud\bin\codex-hud.mjs'
+node "$codexHudCli" launch --
 node "$codexHudCli" status
 node "$codexHudCli" watch --cwd 'C:\Projects\My Project'
 node "$codexHudCli" preview

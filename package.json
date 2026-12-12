@@ -1,6 +1,6 @@
 {
   "name": "codex-hud",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "private": true,
   "configBackupVersion": 3,
   "description": "Native status line and session activity view for Codex CLI",

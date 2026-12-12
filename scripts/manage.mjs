@@ -154,6 +154,7 @@ async function configure(directory, home, command, { publish, upgrade = false, e
     } else if (result.preserved) {
       console.log('继续使用您后来修改的终端设置。');
     }
+    return result;
   } finally {
     connection?.close();
   }
@@ -344,6 +345,7 @@ async function manage(home, command) {
   const next = join(staging, 'next');
   const previous = join(staging, 'previous');
   let record;
+  let settings;
   try {
     mkdirSync(next, { mode: 0o700 });
     const preparing = {
@@ -353,7 +355,7 @@ async function manage(home, command) {
     writeTransaction(home, preparing);
     record = preparing;
     if (installing) copyPackage(next, stagedFiles);
-    await configure(installing ? next : source, home, command, {
+    settings = await configure(installing ? next : source, home, command, {
       upgrade: installing && Boolean(files?.length),
       publish(backupId) {
         const extras = files === null ? [] : listExtras(runtime, files, next, stagedFiles);
@@ -395,6 +397,20 @@ async function manage(home, command) {
   writeTransaction(home, { ...record, phase: 'committed' });
   await recoverTransaction(home);
   console.log(installing ? `Codex HUD 已安装至 ${runtime}` : 'Codex HUD 已卸载。');
+  if (settings.preservedWithoutBackup) {
+    const installedCli = join(runtime, cli);
+    const windows = process.platform === 'win32';
+    const invoke = windows
+      ? `$env:CODEX_HOME = '${home.replace(/['‘’‚‛]/gu, '$&$&')}'; node (Join-Path $env:CODEX_HOME 'codex-hud/${cli}')`
+      : `command env ${shellQuote('CODEX_HOME=' + home)} node ${shellQuote(installedCli)}`;
+    console.log('Codex HUD 运行文件已更新。因缺少原设置备份，已保留现有终端设置，多行 HUD 可能未启用。');
+    console.log(windows
+      ? '请在原项目目录打开新的 PowerShell 检查。命令中的 CODEX_HOME 赋值仅在该窗口生效。'
+      : '请在原项目目录的 Bash 或 Zsh 中检查生效的设置。');
+    console.log(`  ${invoke} doctor`);
+    console.log('若 doctor 显示待配置、无其他配置层覆盖，且希望备份当前值并应用三项 HUD 设置，请运行以下命令，然后重新打开 Codex。');
+    console.log(`  ${invoke} install`);
+  }
 }
 
 async function main() {

@@ -3,13 +3,14 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, openSync, readFileSync } from 'node:fs';
 import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { STATUS_LINE } from '../lib/installation.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const backupName = 'codex-hud-statusline.json';
+const missingBackupNotice = /^Codex HUD 运行文件已更新。因缺少原设置备份/mu;
 const transactionName = '.codex-hud-transaction.json';
 const sharedLockNames = ['.codex-hub-runtime.lock', 'codex-hub-statusline.json.lock'];
 const legacyStatusLine = [
@@ -92,11 +93,11 @@ async function fixture(t, homeName = 'custom home') {
     await writeFile(join(tools, 'codex'), '#!/bin/sh\nexec "$CODEX_HUD_TEST_NODE" "$CODEX_HUD_TEST_SERVER" "$@"\n', { mode: 0o700 });
   }
 
-  function run(path, args, additionalEnv = {}, nodeArgs = []) {
+  function invoke(executable, args, additionalEnv = {}) {
     const output = join(temp, 'output');
     const log = openSync(output, 'w');
     try {
-      const result = spawnSync(process.execPath, [...nodeArgs, path, ...args], {
+      const result = spawnSync(executable, args, {
         cwd: temp, env: { ...env, ...additionalEnv }, stdio: ['ignore', log, log], timeout: 20_000,
       });
       if (result.error) throw result.error;
@@ -106,11 +107,29 @@ async function fixture(t, homeName = 'custom home') {
     }
   }
 
+  function run(path, args, additionalEnv, nodeArgs = []) {
+    return invoke(process.execPath, [...nodeArgs, path, ...args], additionalEnv);
+  }
+
+  function runGuidance(command, otherHome) {
+    assert.ok(command, 'the upgrade output should supply the command');
+    const windows = process.platform === 'win32';
+    const additionalEnv = {
+      [pathKey]: [tools, dirname(process.execPath), process.env[pathKey]].filter(Boolean).join(delimiter),
+      CODEX_HOME: otherHome,
+    };
+    if (!windows) return invoke('/bin/sh', ['-eu', '-c', command], additionalEnv);
+    const shell = join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const script = '$ErrorActionPreference = "Stop"\n' + command + '\nexit $LASTEXITCODE';
+    return invoke(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+      additionalEnv);
+  }
+
   function manage(command, { source = root, additionalEnv } = {}) {
     return run(join(source, 'scripts', 'manage.mjs'), [command], additionalEnv);
   }
 
-  return { temp, home, runtime, config, backup, original, manage, run };
+  return { temp, home, runtime, config, backup, original, manage, run, runGuidance };
 }
 
 function assertSuccess(result) {
@@ -121,10 +140,12 @@ const bundledHost = ['linux', 'darwin', 'win32'].includes(process.platform)
   && ['x64', 'arm64'].includes(process.arch);
 
 test('installs all HUD options in one write and preserves a later title edit on uninstall', async t => {
-  const { temp, runtime, config, original, manage } = await fixture(t);
+  const { temp, runtime, config, original, manage } = await fixture(t, 'doctor');
   const log = join(temp, 'config edits');
   const additionalEnv = { CODEX_HUD_TEST_WRITE_LOG: log };
-  assertSuccess(manage('install', { additionalEnv }));
+  const installedResult = manage('install', { additionalEnv });
+  assertSuccess(installedResult);
+  assert.doesNotMatch(installedResult.output, missingBackupNotice);
   const installed = JSON.parse(await readFile(config, 'utf8'));
   assert.deepEqual(installed, { tui: { ...original.tui, ...hudOptions } });
 
@@ -455,8 +476,8 @@ async function clearInterruptedLocks(home) {
   for (const name of sharedLockNames) await rmdir(join(home, name));
 }
 
-async function legacyInstallation(t, { version = '0.1.1', statusLine = legacyStatusLine } = {}) {
-  const installed = await fixture(t);
+async function legacyInstallation(t, { version = '0.1.1', statusLine = legacyStatusLine, homeName } = {}) {
+  const installed = await fixture(t, homeName);
   const { runtime, config, backup, original, manage } = installed;
   assertSuccess(manage('install'));
   await writeFile(config, JSON.stringify({ tui: { ...original.tui, status_line: statusLine } }));
@@ -613,7 +634,9 @@ test('upgrades an owned v0.2.8 footer and restores the original terminal options
   await writeFile(config, JSON.stringify({ tui: { ...before.tui, status_line: previousStatusLine } }));
   await saveLegacyBackup();
 
-  assertSuccess(manage('install'));
+  const upgraded = manage('install');
+  assertSuccess(upgraded);
+  assert.doesNotMatch(upgraded.output, missingBackupNotice);
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')).tui, { ...before.tui, ...hudOptions });
   assertSuccess(manage('uninstall', { source: runtime }));
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), before);
@@ -635,17 +658,58 @@ test('uninstall restores the original footer when upgrade is interrupted at runt
 });
 
 for (const [version, statusLine] of [['0.1.1', legacyStatusLine], ['0.2.8', previousStatusLine]]) {
-  test(`keeps unowned v${version} settings during an upgrade`, async t => {
+  test(`keeps unowned v${version} settings during upgrade and direct uninstall`, async t => {
     const { config, backup, original, manage } = await legacyInstallation(t, { version, statusLine });
-    const edited = { tui: { ...original.tui, status_line: statusLine, terminal_title: [] } };
-    await writeFile(config, JSON.stringify(edited));
-    assertSuccess(manage('install'));
-    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), edited);
+    const before = JSON.stringify({ tui: { ...original.tui, status_line: statusLine, terminal_title: [] } });
+    await writeFile(config, before);
+    const upgraded = manage('install');
+    assertSuccess(upgraded);
+    assert.equal(await readFile(config, 'utf8'), before);
     await assert.rejects(lstat(backup), { code: 'ENOENT' });
-    assertSuccess(manage('uninstall'));
-    assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), edited);
+    assert.match(upgraded.output, missingBackupNotice);
+    const uninstalled = manage('uninstall');
+    assertSuccess(uninstalled);
+    assert.doesNotMatch(uninstalled.output, missingBackupNotice);
+    assert.equal(await readFile(config, 'utf8'), before);
+    await assert.rejects(lstat(backup), { code: 'ENOENT' });
   });
 }
+
+test('upgrade guidance checks and applies settings in the installed home even with a different CODEX_HOME', async t => {
+  const { temp, runtime, config, backup, original, manage, run, runGuidance } = await legacyInstallation(t, {
+    version: '0.2.8', statusLine: previousStatusLine, homeName: "custom '中文’ $(literal) & home",
+  });
+  const before = await readFile(config, 'utf8');
+  const otherHome = join(temp, 'unrelated home');
+  const otherConfig = join(otherHome, 'config.toml');
+  const otherBefore = JSON.stringify({ tui: { theme: 'unrelated', status_line: ['project-name'] } });
+  await mkdir(otherHome);
+  await writeFile(otherConfig, otherBefore);
+
+  const upgraded = manage('install');
+  assertSuccess(upgraded);
+  assert.match(upgraded.output, /运行文件已更新.*缺少.*备份.*保留.*多行 HUD/u);
+  assert.match(upgraded.output, /待配置.*无[^。]*配置层覆盖.*备份.*三项.*重新打开 Codex/u);
+  const installedVersion = run(join(runtime, 'bin', 'codex-hud.mjs'), ['--version']);
+  assertSuccess(installedVersion);
+  assert.equal(installedVersion.output.trim(), JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version);
+
+  const instructions = upgraded.output.split(/\r?\n/).map(line => line.trim());
+  const diagnosis = runGuidance(instructions.find(line => line.endsWith(' doctor')), otherHome);
+  assertSuccess(diagnosis);
+  assert.match(diagnosis.output, /终端设置待配置/u);
+  assert.ok(diagnosis.output.includes('tui.status_line = ' + JSON.stringify(previousStatusLine)), diagnosis.output);
+  assert.equal(await readFile(config, 'utf8'), before);
+  await assert.rejects(lstat(backup), { code: 'ENOENT' });
+
+  assertSuccess(runGuidance(instructions.find(line => line.endsWith(' install')), otherHome));
+  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), { tui: { ...original.tui, ...hudOptions } });
+  assert.equal(await readFile(otherConfig, 'utf8'), otherBefore);
+  assert.deepEqual(await readdir(otherHome), ['config.toml']);
+  assertSuccess(manage('uninstall'));
+  assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), JSON.parse(before));
+  await assert.rejects(lstat(backup), { code: 'ENOENT' });
+});
 
 test('preserves footer edits and the first backup across repeated installs', async (t) => {
   const { config, backup, original, manage } = await fixture(t);
@@ -653,7 +717,9 @@ test('preserves footer edits and the first backup across repeated installs', asy
   const firstBackup = await readFile(backup, 'utf8');
   const custom = { ...original, tui: { theme: 'different', status_line: ['project-name'] } };
   await writeFile(config, JSON.stringify(custom));
-  assertSuccess(manage('install'));
+  const repeated = manage('install');
+  assertSuccess(repeated);
+  assert.doesNotMatch(repeated.output, missingBackupNotice);
   assert.equal(await readFile(backup, 'utf8'), firstBackup);
   assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), custom);
   assertSuccess(manage('uninstall'));
